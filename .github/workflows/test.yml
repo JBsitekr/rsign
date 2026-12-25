@@ -13,12 +13,8 @@ jobs:
       - uses: actions/checkout@v7
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
-  # the code for phones can only be compiled here, not run
-  ios:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup target add aarch64-apple-ios
-      - run: cargo check --locked --lib --target aarch64-apple-ios
+      # the code for phones can only be compiled here, not run
+      - if: matrix.os == 'macos-latest'
+        run: rustup target add aarch64-apple-ios && cargo check --locked --lib --target aarch64-apple-ios
         env:
           OPENSSL_DIR: /opt/homebrew/opt/openssl@3

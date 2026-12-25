@@ -79,7 +79,34 @@ rsign -k ... -m ... -o 결과.ipa [-z 단계] 입력.ipa
 - IPA는 `$TMPDIR`이나 `/tmp`에 풀어요. 앱 전체가 들어갈 자리가 있어야 해요.
 - 걸린 시간과 서명하지 않은 것을 출력해요.
 
-다른 기능:
+### 서명하면서 앱 바꾸기
+
+```
+rsign -k ... -m ... -b com.example.second -n "두 번째" -l tweak.dylib -o 결과.ipa 입력.ipa
+```
+
+| | |
+|---|---|
+| `-b ID` | 번들 ID. 확장과 워치 앱의 ID도 따라 바뀌어요 |
+| `-n 이름` | 아이콘 아래 이름. 모든 언어에서 바뀌어요 |
+| `-r 버전` | 버전 |
+| `-I PNG` | 아이콘 |
+| `-l DYLIB` | 라이브러리를 앱에 넣고 불러와요. `-w`는 못 불러와도 앱이 켜지게, `-P`는 확장에서도 불러오게 해요 |
+| `-D DYLIB` | 이 라이브러리를 더 불러오지 않아요 |
+| `-M 버전` | 설치할 수 있는 가장 낮은 iOS |
+| `-S` | 앱의 문서를 파일 앱에 보여요 |
+| `-U` | 앱의 목록에 없는 기종에도 설치돼요 |
+| `-E`, `-W` | 확장, 워치 앱을 빼요 |
+
+`-l`과 `-D`는 여러 번 쓸 수 있어요. 옵션도 결과도 zsign과 같고, 다른 점은 이것뿐이에요.
+
+- zsign은 이름을 Info.plist와 중국어에서만 바꿔서, 다른 언어에서는 옛 이름이 남아요.
+- zsign은 옛 ID와 같은 글자를 어디서나 바꿔요. `com.app`이면 `com.apple`도 바뀌어요. rsign은 앱에 속한 ID만
+  바꾸고, 앱 ID로 시작하지 않아서 iOS가 거부하는 확장은 바로잡아요.
+- zsign은 Info.plist의 다른 글을 망가뜨려요. `&`가 `&amp;`로 바뀌고 줄바꿈이 사라져요.
+- 앱 ID를 딴 백그라운드 작업이 계속 돌아가고, 확장도 새 버전이 돼요.
+
+### 다른 명령
 
 ```
 rsign verify APP                 서명한 앱이나 IPA가 스스로 적은 내용을 모두 검사
@@ -107,6 +134,7 @@ use rsign::{bundle, pack, sign::Asset, zip};
 
 let asset = Asset::load(&p12, "password", &profile, None)?;
 zip::extract("in.ipa".as_ref(), "work".as_ref(), None)?;
+// 바꾸려면 여기서 change::Changes { id: Some("com.example.second".into()), ..Default::default() }.apply(app)?
 bundle::sign_folder("work/Payload/My.app".as_ref(), &asset, false)?;
 pack::write("work/Payload/My.app".as_ref(), "out.ipa".as_ref(), 1, Some("in.ipa".as_ref()), None)?;
 ```
@@ -133,9 +161,8 @@ CodeDirectory 하나이고, iOS 11 이상에서 써요.
 
 ## zsign에는 있고 rsign에는 없는 것
 
-인증서 없는 서명(ad hoc), 확장마다 다른 프로파일, 따로 있는 인증서 파일(`-c`), 번들 ID·이름·버전·아이콘
-바꾸기와 확장 빼기, 확장에 라이브러리 넣기, 서명 결과를 다음 실행에 다시 쓰기(`.zsign_cache`), iOS 10
-이하용 SHA-1, 윈도우, 기기에 설치하기.
+인증서 없는 서명(ad hoc), 확장마다 다른 프로파일, 따로 있는 인증서 파일(`-c`), 서명 결과를 다음 실행에
+다시 쓰기(`.zsign_cache`), iOS 10 이하용 SHA-1, 윈도우, 기기에 설치하기.
 
 ## 테스트
 

@@ -1,6 +1,6 @@
 //! Command line for the rsign library.
 
-use rsign::{bundle, dylib, ocsp, pack, plists, sign::{self, Res}, verify, zip};
+use rsign::{bundle, change::Changes, dylib, ocsp, pack, plists, sign::{self, Res}, verify, zip};
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
@@ -19,6 +19,17 @@ Sign an app folder (or a single Mach-O file) in place, or an IPA into a new one:
     -R  leave the profile out of the app
     -z  0 stored, 1 to 9 deflated (default 1: files that didn't change are copied from IN.ipa)
   The password can also come from RSIGN_PASSWORD.
+  To change the app on the way:
+    -b ID       bundle ID, also at the start of those of its extensions
+    -n NAME     name below the icon, in every language
+    -r VERSION
+    -I PNG      icon
+    -l DYLIB    put this into the app and load it; -w: the app starts even without it,
+                -P: load it in the extensions too
+    -D DYLIB    don't load this any more
+    -M VERSION  oldest iOS that installs the app
+    -S  show the app's documents in Files     -U  allow models that are not on the app's list
+    -E  leave out the extensions              -W  leave out the watch app
 
   rsign verify APP                 check everything a signed app (or IPA, or single Mach-O file)
                                    states about itself
@@ -183,6 +194,7 @@ fn unpack(ipa: &Path, mut left: Vec<PathBuf>) -> Res<(Temp, PathBuf, String)> {
 
 fn sign_app(args: &[&str]) -> Res<String> {
     let (mut p12, mut pass, mut prov, mut ent, mut out, mut level, mut remove, mut input) = (None, password(), None, None, None, 1, false, None);
+    let mut change = Changes::default();
     let mut args = args.iter().copied();
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
@@ -194,16 +206,35 @@ fn sign_app(args: &[&str]) -> Res<String> {
             "-o" => out = Some(value()?),
             "-z" => level = level_of(value()?)?,
             "-R" => remove = true,
+            "-b" => change.id = Some(value()?.into()),
+            "-n" => change.name = Some(value()?.into()),
+            "-r" => change.version = Some(value()?.into()),
+            "-I" => change.icon = Some(value()?.into()),
+            "-l" => change.add.push(value()?.into()),
+            "-w" => change.weak = true,
+            "-P" => change.in_extensions = true,
+            "-D" => change.drop.push(value()?.into()),
+            "-M" => change.min_os = Some(value()?.into()),
+            "-S" => change.share_files = true,
+            "-U" => change.any_device = true,
+            "-E" => change.no_extensions = true,
+            "-W" => change.no_watch = true,
             _ if a.starts_with('-') || input.is_some() => return Err(format!("{a}: unknown option\n{USAGE}")),
             _ => input = Some(Path::new(a)),
         }
     }
     let (Some(p12), Some(prov), Some(input)) = (p12, prov, input) else { return Err(USAGE.into()) };
     let asset = sign::Asset::load(&read(p12)?, &pass, &read(prov)?, ent.map(read).transpose()?)?;
+    let sign = |app: &Path| {
+        asset.check()?; // before anything is changed
+        let notes = change.apply(app)?;
+        let account = bundle::sign_folder(app, &asset, remove)?;
+        Ok::<_, String>(notes.iter().fold(account, |a, n| a + "; " + n))
+    };
     let left: Vec<PathBuf> = out.iter().map(|o| pack::part(Path::new(o))).collect();
     if !is_ipa(input)? {
         delete_when_stopped(left);
-        let account = bundle::sign_folder(input, &asset, remove)?;
+        let account = sign(input)?;
         if let Some(out) = out {
             pack::write(input, Path::new(out), level, None, None)?;
         }
@@ -211,7 +242,7 @@ fn sign_app(args: &[&str]) -> Res<String> {
     }
     let out = out.ok_or("an IPA needs -o OUT.ipa")?;
     let (_temp, app, unpacked) = unpack(input, left)?;
-    let account = bundle::sign_folder(&app, &asset, remove)?;
+    let account = sign(&app)?;
     pack::write(&app, Path::new(out), level, Some(input), None)?;
     Ok(format!("{unpacked}\n{account}"))
 }

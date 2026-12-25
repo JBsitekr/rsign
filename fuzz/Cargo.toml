@@ -37,6 +37,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "change"
+path = "fuzz_targets/change.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ipa"
 path = "fuzz_targets/ipa.rs"
 test = false

@@ -82,7 +82,35 @@ default, files that did not change are copied from the old IPA as they are.
 - An IPA is unpacked in `$TMPDIR` or `/tmp`. There must be room for the whole app.
 - What it prints is an account of times, and of what it did not sign.
 
-Other things it can do:
+### Change the app on the way
+
+```
+rsign -k ... -m ... -b com.example.second -n "Second one" -l tweak.dylib -o OUT.ipa IN.ipa
+```
+
+| | |
+|---|---|
+| `-b ID` | bundle ID. Those of its extensions and watch app follow |
+| `-n NAME` | name below the icon, in every language |
+| `-r VERSION` | version |
+| `-I PNG` | icon |
+| `-l DYLIB` | puts a library into the app and loads it. `-w`: the app starts even if that fails. `-P`: extensions load it too |
+| `-D DYLIB` | doesn't load this library any more |
+| `-M VERSION` | the oldest iOS that installs the app |
+| `-S` | shows the app's documents in Files |
+| `-U` | installs on models that are not on the app's list |
+| `-E`, `-W` | leaves out the extensions, the watch app |
+
+`-l` and `-D` can be repeated. The options are zsign's, and so is the result, except that
+
+- zsign changes the name in Info.plist and in Chinese, so the old one stays in other languages.
+- zsign replaces the old ID wherever it finds the text: `com.app` in `com.apple` too. Here only IDs that
+  belong to the app change, and an extension that isn't named after the app, which iOS refuses, is put
+  right.
+- zsign damages other texts in Info.plist: `&` becomes `&amp;`, and line breaks are gone.
+- background tasks named after the app keep working, and extensions get the new version too.
+
+### Other commands
 
 ```
 rsign verify APP                 check everything a signed app or IPA states about itself
@@ -110,6 +138,7 @@ use rsign::{bundle, pack, sign::Asset, zip};
 
 let asset = Asset::load(&p12, "password", &profile, None)?;
 zip::extract("in.ipa".as_ref(), "work".as_ref(), None)?;
+// here change::Changes { id: Some("com.example.second".into()), ..Default::default() }.apply(app)?
 bundle::sign_folder("work/Payload/My.app".as_ref(), &asset, false)?;
 pack::write("work/Payload/My.app".as_ref(), "out.ipa".as_ref(), 1, Some("in.ipa".as_ref()), None)?;
 ```
@@ -138,9 +167,8 @@ CodeDirectory with SHA-256, for iOS 11 and later.
 ## What zsign can do and rsign can't
 
 Signing without a certificate (ad hoc); several profiles, one for each extension; a certificate in a file
-of its own (`-c`); changing the bundle ID, name, version or icon, and removing extensions; injecting
-libraries into extensions; keeping signatures from one run to the next (`.zsign_cache`); SHA-1 for iOS 10 and
-older; Windows; installing on a device.
+of its own (`-c`); keeping signatures from one run to the next (`.zsign_cache`); SHA-1 for iOS 10
+and older; Windows; installing on a device.
 
 ## Tests
 

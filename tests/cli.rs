@@ -44,6 +44,25 @@ fn from_ipa_to_ipa() {
     assert!(!app.join("embedded.mobileprovision").exists());
     let list = rsign(&["list", &p("T.app/App")]).unwrap();
     assert_eq!(list, "/usr/lib/libSystem.B.dylib");
+    // changed on the way
+    put(&t.0, "x.dylib", &Slice::dylib().build());
+    put(&t.0, "icon.png", b"\x89PNG\r\n\x1a\n");
+    let (second, dylib) = (p("second.ipa"), p("x.dylib"));
+    let change = |more: &[&str]| rsign(&[&["-k", &p12, "-m", &prov, "-o", &second], more].concat());
+    for bad in [&["-b", "a b", &ipa][..], &["-l", &prov, &ipa], &["-D", "x.dylib", &ipa], &["-b"]] {
+        assert!(change(bad).is_err() && !t.path("second.ipa").exists(), "{bad:?}");
+    }
+    change(&["-b", "com.second", "-n", "Second", "-r", "2", "-M", "15.0", "-I", &p("icon.png"), "-l", &dylib, "-w", "-P", "-S", "-U", "-W", &ipa]).unwrap();
+    rsign(&["verify", &second]).unwrap();
+    rsign(&["extract", &second, &p("second")]).unwrap();
+    let info = fs::read_to_string(t.path("second/Payload/T.app/Info.plist")).unwrap();
+    for text in ["<string>com.second<", "<string>Second<", "<string>2<", "<string>15.0<", "<string>AppIcon60x60<", "UIFileSharingEnabled"] {
+        assert!(info.contains(text), "{text}");
+    }
+    assert!(rsign(&["list", &p("second/Payload/T.app/PlugIns/W.appex/W")]).unwrap().ends_with("/../../x.dylib"));
+    change(&["-D", "x.dylib", "-E", &second]).unwrap(); // in the place of the one it comes from
+    rsign(&["extract", &second, &p("third")]).unwrap();
+    assert!(!t.path("third/Payload/T.app/PlugIns").exists() && !t.path("third/Payload/T.app/x.dylib").exists());
     // nothing is left in the temporary folder, and mistakes are errors
     for bad in [&["-k", &p12, "-m", &prov, &ipa][..], &["-k", &p12, "-m", &prov, "nothing.app"], &["-k", &p12], &["-x", "y"], &["-k"], &[], &["T.app"], &["verify"], &["-k", &p12, "-p", "wrong", "-m", &prov, &p("T.app")], &["-k", &p12, "-m", &prov, "-o", &out, "-z", "x", &ipa], &["-k", &p12, "-m", &prov, "-o", &out, "-z", "10", &ipa], &["ipa", &p("T.app"), &out, "10"]] {
         assert!(rsign(bad).is_err(), "{bad:?}");

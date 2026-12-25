@@ -31,6 +31,7 @@ pub(crate) const LC_LOAD_DYLIB: u32 = 0xc;
 pub(crate) const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
 pub(crate) const LC_CODE_SIGNATURE: u32 = 0x1d;
 const MH_EXECUTE: u32 = 0x2;
+const MH_DYLIB: u32 = 0x6;
 
 pub(crate) fn rd32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
@@ -73,6 +74,11 @@ pub fn is_macho(b: &[u8]) -> bool {
 /// Can this file's Mach-O structure be read? (not a promise that it can be signed)
 pub(crate) fn readable(path: &Path) -> bool {
     File::open(path).and_then(|f| map(&f)).is_ok_and(|m| is_macho(&m) && slices(&m).is_ok())
+}
+
+/// Is this a file that apps can load?
+pub(crate) fn is_dylib(b: &[u8]) -> bool {
+    is_macho(b) && slices(b).is_ok_and(|all| all.iter().all(|s| rd32(s.of(b), 12) == MH_DYLIB))
 }
 
 /// The file's bytes, read as they are touched. Never written through: a full disk would then
@@ -292,16 +298,31 @@ pub(crate) fn headers(f: &File) -> Option<Vec<Header>> {
     Some(all.iter().map(|s| Header { at: s.off as u64, size: s.header_size, bytes: s.of(&m)[..s.cmds_end + s.cmds_free].to_vec() }).collect())
 }
 
+/// Changed headers, still to be written to their file.
+pub(crate) struct Edited {
+    path: PathBuf,
+    file: File,
+    all: Vec<Header>,
+}
+
+impl Edited {
+    /// None if `change` failed on the header of one slice.
+    pub(crate) fn new(path: &Path, change: impl FnMut(&mut Header) -> bool) -> Option<Edited> {
+        let file = files::open_to_change(path).ok()?;
+        let mut all = headers(&file)?;
+        all.iter_mut().all(change).then(|| Edited { path: path.into(), file, all })
+    }
+
+    pub(crate) fn write(self) -> Res<()> {
+        files::forget(&self.file);
+        self.all.iter().try_for_each(|h| self.file.write_all_at(&h.bytes, h.at)).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+}
+
 /// Runs `change` on the header of every slice, then writes them back; none of them if one failed.
 /// This breaks the signature, if there is one.
-pub fn edit(path: &Path, mut change: impl FnMut(&mut Header) -> bool) -> bool {
-    let Ok(f) = files::open_to_change(path) else { return false };
-    let Some(mut all) = headers(&f) else { return false };
-    if !all.iter_mut().all(&mut change) {
-        return false;
-    }
-    files::forget(&f);
-    all.iter().all(|h| f.write_all_at(&h.bytes, h.at).is_ok())
+pub fn edit(path: &Path, change: impl FnMut(&mut Header) -> bool) -> bool {
+    Edited::new(path, change).is_some_and(|e| e.write().is_ok())
 }
 
 // MARK: Signing

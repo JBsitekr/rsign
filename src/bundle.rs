@@ -31,10 +31,10 @@ use std::{
 };
 
 /// A bundle to sign.
-struct Node<'a> {
+pub(crate) struct Node<'a> {
     rel: String, // "" for the app itself
-    id: String,
-    exe: String,
+    pub(crate) id: String,
+    pub(crate) exe: String,
     /// SHA-256 of Info.plist
     info: [u8; 32],
     /// How many bundles are around it
@@ -48,11 +48,11 @@ struct Node<'a> {
 
 impl Node<'_> {
     /// Path below the app of something in this bundle
-    fn path(&self, name: &str) -> String {
+    pub(crate) fn path(&self, name: &str) -> String {
         if self.rel.is_empty() { name.into() } else { format!("{}/{name}", self.rel) }
     }
 
-    fn exe_is_macho(&self, app: &Path) -> bool {
+    pub(crate) fn exe_is_macho(&self, app: &Path) -> bool {
         let exe = app.join(self.path(&self.exe));
         fs::symlink_metadata(&exe).is_ok_and(|m| m.is_file()) && macho::readable(&exe)
     }
@@ -84,7 +84,7 @@ struct Job<'a> {
 }
 
 /// None if the folder has no usable Info.plist: then it is no bundle to sign.
-fn node<'a>(app: &Path, rel: &str) -> Option<Node<'a>> {
+pub(crate) fn node<'a>(app: &Path, rel: &str) -> Option<Node<'a>> {
     let data = Whole::open(&app.join(rel).join("Info.plist")).ok()?;
     let plist = plists::read(&data).ok()?;
     let text = |k: &str| plist.as_dictionary()?.get(k)?.as_string().filter(|s| !s.is_empty() && !s.contains('\0')).map(str::to_string);
@@ -94,6 +94,18 @@ fn node<'a>(app: &Path, rel: &str) -> Option<Node<'a>> {
         return None;
     }
     Some(Node { rel: rel.into(), id, exe, info: hash::sha256(&data), depth: 0, range: 0..0, res_at: 0, exe_at: 0, draft: Mutex::new(None) })
+}
+
+/// The app folder's own bundle, with an executable that can be read.
+pub(crate) fn root<'a>(app: &Path) -> Res<Node<'a>> {
+    let root = node(app, "").ok_or("Can't get BundleID or BundleExecutable in Info.plist")?;
+    root.exe_is_macho(app).then_some(()).ok_or_else(|| format!("{}: not a Mach-O executable", root.exe))?;
+    Ok(root)
+}
+
+/// Is `rel` one of the app's own extensions? One in a watch app belongs to that.
+pub(crate) fn is_extension(rel: &str) -> bool {
+    rel.strip_prefix("PlugIns/").or(rel.strip_prefix("Extensions/")).is_some_and(|n| n.ends_with(".appex") && !n.contains('/'))
 }
 
 /// Signs the .app folder in place (zsign ZBundle::SignFolder with force). Returns a one-line
@@ -109,10 +121,7 @@ pub fn sign_folder(app: &Path, asset: &Asset, remove_provision: bool) -> Res<Str
         macho::draft(app, asset, None, false)?.sign([0; 32])?;
         return Ok(doubts.fold(format!("1 Mach-O file, {:.2} s", start.elapsed().as_secs_f64()), |s, d| s + "; " + &d));
     }
-    let root = node(app, "").ok_or("Can't get BundleID or BundleExecutable in Info.plist")?;
-    if !root.exe_is_macho(app) {
-        return Err(format!("{}: not a Mach-O executable", root.exe));
-    }
+    let root = root(app)?;
     if !remove_provision {
         files::write_nofollow(&app.join("embedded.mobileprovision"), &asset.prov_data)?;
     }
@@ -129,6 +138,9 @@ pub fn sign_folder(app: &Path, asset: &Asset, remove_provision: bool) -> Res<Str
     let mut nodes = vec![root]; // in tree order: outer bundles before inner ones
     for (n, ok) in found {
         if ok { nodes.push(n) } else { notes.push(format!("not signed: {} (no Mach-O executable)", n.rel)) }
+    }
+    for n in nodes.iter().filter(|n| is_extension(&n.rel) && !n.id.strip_prefix(&nodes[0].id).is_some_and(|r| r.starts_with('.'))) {
+        notes.push(format!("iOS will refuse this: the ID of {}, {}, doesn't start with the app's", n.rel, n.id));
     }
 
     // the list as it will be when signing is done: each bundle with a CodeResources file

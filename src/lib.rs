@@ -13,11 +13,14 @@
 //! # }
 //! ```
 //!
+//! [`change::Changes`] gives the app another ID or name before it is signed, or a library to load.
+//!
 //! The same for C is in [`capi`]. Work is spread over rayon's current thread pool.
 
 mod apple_certs;
 pub mod bundle;
 pub mod capi;
+pub mod change;
 pub mod dylib;
 pub mod files;
 pub mod hash;
