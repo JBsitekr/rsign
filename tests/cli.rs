@@ -5,7 +5,6 @@ mod common;
 use common::*;
 use rsign::{pack, verify};
 use std::{
-    ffi::CString,
     fs,
     os::unix::{ffi::OsStrExt, process::ExitStatusExt},
     path::Path,
@@ -76,23 +75,27 @@ fn from_ipa_to_ipa() {
 fn stopped_on_the_way() {
     let t = Tmp::new();
     sample_app(&t.path("T.app"));
+    // two values in no order: level 9 works on them for seconds
+    let mut bits = vec![0; 8 << 20];
+    openssl::rand::rand_bytes(&mut bits).unwrap();
+    bits.iter_mut().for_each(|b| *b &= 1);
+    put(&t.0, "T.app/bits", &bits);
     pack::write(&t.path("T.app"), &t.path("in.ipa"), 0, None, None).unwrap();
     put(&t.0, "c.p12", &rsa().p12);
     put(&t.0, "prov", &rsa().profile);
     fs::create_dir(t.path("work")).unwrap();
+    let unpacked = || fs::read_dir(t.path("work")).unwrap().next().is_some();
+    let writing = || t.path("out.ipa.part").exists();
     for signal in [libc::SIGTERM, libc::SIGINT] {
-        // it waits there until somebody reads, which nobody does
-        let part = t.path("out.ipa.part");
-        assert_eq!(unsafe { libc::mkfifo(CString::new(part.as_os_str().as_bytes()).unwrap().as_ptr(), 0o600) }, 0);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rsign")).current_dir(&t.0).env("TMPDIR", t.path("work")).args(["-k", "c.p12", "-p", PASSWORD, "-m", "prov", "-o", "out.ipa", "in.ipa"]).spawn().unwrap();
-        let signed = || fs::read_dir(t.path("work")).unwrap().flatten().any(|d| d.path().join("Payload/T.app/_CodeSignature/CodeResources").exists());
-        while !signed() {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rsign")).current_dir(&t.0).env("TMPDIR", t.path("work")).args(["-k", "c.p12", "-p", PASSWORD, "-m", "prov", "-z", "9", "-o", "out.ipa", "in.ipa"]).spawn().unwrap();
+        while !writing() {
             assert!(child.try_wait().unwrap().is_none());
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(unpacked());
         unsafe { libc::kill(child.id() as i32, signal) };
         assert_eq!(child.wait().unwrap().signal(), Some(signal));
-        assert!(fs::read_dir(t.path("work")).unwrap().next().is_none() && fs::symlink_metadata(&part).is_err());
+        assert!(!unpacked() && !writing() && !t.path("out.ipa").exists());
     }
 }
 
