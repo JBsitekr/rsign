@@ -18,13 +18,13 @@ As with any other tool, you need a signing certificate from Apple and a provisio
 byte. [`tools/compare.sh`](tools/compare.sh) checks that; 45 of 45 apps of up to 370 MB were the
 same.[^1]
 
-**Two to six times as fast.**
+**Two to six times as fast.** In seconds:
 
 | | folder: zsign 1.1.3 | rsign | IPA to IPA: zsign 1.1.3 | rsign |
 |---|---:|---:|---:|---:|
-| 785 files, 185 MB, mostly code | 1.14 s | **0.26 s** | 5.2 s | **1.5 s** |
-| 2246 files, 447 MB | 4.05 s | **0.80 s** | 14.6 s | **3.3 s** |
-| 1558 files, 438 MB, mostly resources | 1.74 s | **0.83 s** | 13.1 s | **2.1 s** |
+| 785 files, 185 MB, mostly code | 1.14 | **0.26** | 5.2 | **1.5** |
+| 2246 files, 447 MB | 4.05 | **0.80** | 14.6 | **3.3** |
+| 1558 files, 438 MB, mostly resources | 1.74 | **0.83** | 13.1 | **2.1** |
 
 Best of 3 on a Pentium G5420: two cores, and no instructions for SHA. The IPAs are compressed (`-z 1`),
 to about the same size.

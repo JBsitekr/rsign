@@ -17,13 +17,13 @@ rsign -k cert.p12 -p 비밀번호 -m app.mobileprovision -o signed.ipa app.ipa
 **서명이 같아요.** 같은 초에 시작하면 rsign과 zsign 1.1.3이 만든 앱은 바이트까지 같아요.
 [`tools/compare.sh`](tools/compare.sh)로 확인하고, 최대 370MB인 앱 45개가 모두 같았어요.[^1]
 
-**2배에서 6배 빨라요.**
+**2배에서 6배 빨라요.** 단위는 초예요.
 
 | | 폴더: zsign 1.1.3 | rsign | IPA에서 IPA로: zsign 1.1.3 | rsign |
 |---|---:|---:|---:|---:|
-| 파일 785개, 185MB, 대부분 코드 | 1.14초 | **0.26초** | 5.2초 | **1.5초** |
-| 파일 2246개, 447MB | 4.05초 | **0.80초** | 14.6초 | **3.3초** |
-| 파일 1558개, 438MB, 대부분 리소스 | 1.74초 | **0.83초** | 13.1초 | **2.1초** |
+| 파일 785개, 185MB, 대부분 코드 | 1.14 | **0.26** | 5.2 | **1.5** |
+| 파일 2246개, 447MB | 4.05 | **0.80** | 14.6 | **3.3** |
+| 파일 1558개, 438MB, 대부분 리소스 | 1.74 | **0.83** | 13.1 | **2.1** |
 
 펜티엄 G5420에서 세 번 중 가장 빠른 값이에요. 코어 2개에 SHA 전용 명령이 없는 CPU예요. IPA는 압축했고
 (`-z 1`) 크기는 서로 비슷해요.
@@ -84,16 +84,16 @@ rsign -k ... -m ... -o 결과.ipa [-z 단계] 입력.ipa
 ```
 rsign verify APP                 서명한 앱이나 IPA가 스스로 적은 내용을 모두 검사
 rsign compare APP APP            서명한 두 앱이 서명 시각만 다른지
-rsign extract IPA 폴더           풀기
-rsign ipa APP OUT.ipa 단계       묶기
+rsign extract IPA FOLDER         풀기
+rsign ipa APP OUT.ipa LEVEL      묶기
 rsign matches IPA APP            IPA에 이 앱이 그대로 들어 있는지
-rsign entitlements 실행파일      서명된 권한 출력
-rsign list 실행파일              불러오는 라이브러리 출력
-rsign inject 실행파일 DYLIB [weak]   라이브러리 추가
-rsign remove 실행파일 DYLIB...   라이브러리 빼기
-rsign change 실행파일 옛것 새것  다른 라이브러리로 바꾸기
-rsign p12check P12 비밀번호      비밀번호가 맞는지
-rsign ocsp 프로파일 P12 요청.der [응답.der]
+rsign entitlements EXE           서명된 권한 출력
+rsign list EXE                   불러오는 라이브러리 출력
+rsign inject EXE DYLIB [weak]    라이브러리 추가
+rsign remove EXE DYLIB...        라이브러리 빼기
+rsign change EXE OLD NEW         다른 라이브러리로 바꾸기
+rsign p12check P12 PASSWORD      비밀번호가 맞는지
+rsign ocsp PROFILE P12 REQUEST.der [REPLY.der]
                                  Apple이 인증서를 취소했는지. 요청을 쓰고 응답을 읽어요.
                                  비밀번호는 RSIGN_PASSWORD로 줘요
 ```
