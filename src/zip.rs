@@ -386,6 +386,7 @@ pub fn extract(zip: &Path, dest: &Path, progress: Progress) -> Res<String> {
             left_out += &format!("; link to somewhere else left out: {}", e.name());
         }
     }
+    files::next_tick(dest);
     if let Some(report) = progress {
         report(1.0);
     }

@@ -185,6 +185,18 @@ fn changed_after_unpacking() {
     verify::ipa_matches(&ipa, &app).unwrap();
     let out = unpack(&t, "o2", &fs::read(&ipa).unwrap()).unwrap().join("Payload/T.app"); // checks every CRC
     assert!(fs::read(out.join("big.bin")).unwrap() == same_length);
+    // nor one right after signing the app, or only its executable, or after packing
+    let exe = app.join("App");
+    for signed in [Some(&app), Some(&exe), None] {
+        if let Some(path) = signed {
+            rsign::bundle::sign_folder(path, &rsa().asset(), false).unwrap();
+        }
+        let mut data = fs::read(&exe).unwrap();
+        *data.last_mut().unwrap() ^= 1;
+        fs::write(&exe, &data).unwrap();
+        pack::write(&app, &ipa, 0, None, None).unwrap();
+        verify::ipa_matches(&ipa, &app).unwrap();
+    }
 }
 
 fn random(seed: u64) -> impl Iterator<Item = u64> {

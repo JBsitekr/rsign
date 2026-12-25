@@ -21,6 +21,7 @@ use std::{
         },
     },
     path::Path,
+    time::Duration,
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -273,6 +274,25 @@ pub fn forget(f: &File) {
         libc::fremovexattr(f.as_raw_fd(), ATTR.as_ptr(), 0);
         #[cfg(not(target_vendor = "apple"))]
         libc::fremovexattr(f.as_raw_fd(), ATTR.as_ptr());
+    }
+}
+
+/// Returns when the clock of the file system has moved on. If somebody changes a file after that, its
+/// time shows it, even if the checksums were kept just now. Mostly it has moved already, but in Linux
+/// before 6.13 it ticks every few milliseconds. `path`, on that file system, gets a new time.
+pub(crate) fn next_tick(path: &Path) {
+    let touch = || {
+        let f = File::open(path).ok()?;
+        let done = unsafe { libc::futimens(f.as_raw_fd(), std::ptr::null()) } == 0;
+        f.metadata().ok().filter(|_| done).map(|m| (m.mtime(), m.mtime_nsec()))
+    };
+    let first = touch();
+    // the slowest clocks tick every two seconds
+    for _ in 0..2000 {
+        if first.is_none() || touch() != first {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

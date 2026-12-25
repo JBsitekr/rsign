@@ -23,7 +23,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX32: u64 = 0xffff_ffff;
@@ -234,6 +234,8 @@ impl Stream {
         let start = Instant::now();
         let mut entries = list(app)?;
         let listed = start.elapsed().as_secs_f64();
+        // what is newer could still change without getting another time (see files::next_tick)
+        let settled = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64 - 2);
         let read = entries
             .par_iter_mut()
             .with_max_len(16)
@@ -245,7 +247,9 @@ impl Stream {
                 }
                 let f = e.open()?;
                 e.crc = crc32_all(&f);
-                f.remember(e.crc, None);
+                if e.item.mtime < settled {
+                    f.remember(e.crc, None);
+                }
                 Ok(e.size)
             })
             .collect::<Res<Vec<u64>>>()?;

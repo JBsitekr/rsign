@@ -13,6 +13,13 @@ jobs:
       - uses: actions/checkout@v7
       - run: cargo test --locked --no-fail-fast
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # again as on file systems that these computers don't have
+      - if: matrix.os == 'ubuntu-latest'
+        run: |
+          for odd in SLOW_CLOCK NO_ATTRIBUTES; do
+            cc -shared -fPIC -D$odd -o $odd.so tools/odd.c
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env LD_PRELOAD=$PWD/$odd.so" cargo test --locked --no-fail-fast
+          done
       # the code for phones can only be compiled here, not run
       - if: matrix.os == 'macos-latest'
         run: rustup target add aarch64-apple-ios && cargo check --locked --lib --target aarch64-apple-ios

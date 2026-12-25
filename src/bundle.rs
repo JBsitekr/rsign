@@ -119,6 +119,7 @@ pub fn sign_folder(app: &Path, asset: &Asset, remove_provision: bool) -> Res<Str
     let doubts = asset.doubts().into_iter().map(|d| format!("iOS will refuse this: {d}"));
     if app.is_file() {
         macho::draft(app, asset, None, false)?.sign([0; 32])?;
+        files::next_tick(app);
         return Ok(doubts.fold(format!("1 Mach-O file, {:.2} s", start.elapsed().as_secs_f64()), |s, d| s + "; " + &d));
     }
     let root = root(app)?;
@@ -188,6 +189,7 @@ pub fn sign_folder(app: &Path, asset: &Asset, remove_provision: bool) -> Res<Str
     for depth in (0..=nodes.iter().map(|n| n.depth).max().unwrap_or(0)).rev() {
         nodes.par_iter().filter(|n| n.depth == depth).try_for_each(|n| job.sign(n))?;
     }
+    files::next_tick(app);
 
     let done = start.elapsed().as_secs_f64();
     let mut account = format!(

@@ -30,6 +30,16 @@ fn take(s: *mut c_char) -> Option<String> {
     Some(r)
 }
 
+/// Checksums are kept in extended attributes, which not every file system has.
+fn has_attributes(file: &CStr) -> bool {
+    let name = c"user.test";
+    #[cfg(target_vendor = "apple")]
+    let r = unsafe { libc::setxattr(file.as_ptr(), name.as_ptr(), name.as_ptr().cast(), 1, 0, 0) };
+    #[cfg(not(target_vendor = "apple"))]
+    let r = unsafe { libc::setxattr(file.as_ptr(), name.as_ptr(), name.as_ptr().cast(), 1, 0) };
+    r == 0
+}
+
 extern "C" fn progress(ctx: *mut c_void, part: f64) {
     unsafe { (*(ctx as *mut Vec<f64>)).push(part) };
 }
@@ -85,7 +95,7 @@ fn the_whole_way() {
         let (mut size, mut read) = (0, 9);
         let plan = rsign_plan_ipa(a.as_ptr(), &mut size, &mut read);
         // only what signing wrote last: lists and the profile
-        assert!(read < 50_000 && size > 600_000, "{read} {size} {:?}", take(rsign_last_timing()));
+        assert!((read < 50_000 || !has_attributes(&prov)) && size > 600_000, "{read} {size} {:?}", take(rsign_last_timing()));
         assert!(rsign_write_ipa(a.as_ptr(), ipa.as_ptr(), 0, None, null_mut()));
         let mut buf = vec![0; size as usize + 10];
         assert_eq!(rsign_read_ipa(plan, 0, buf.as_mut_ptr(), buf.len() as u64), size as i64);
