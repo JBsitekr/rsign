@@ -18,16 +18,16 @@ As with any other tool, you need a signing certificate from Apple and a provisio
 byte. [`tools/compare.sh`](tools/compare.sh) checks that; 45 of 45 apps of up to 370 MB were the
 same.[^1]
 
-**Two to six times as fast.** In seconds:
+**Two to nine times as fast.** In seconds:
 
 | | folder: zsign 1.1.3 | rsign | IPA to IPA: zsign 1.1.3 | rsign |
 |---|---:|---:|---:|---:|
-| 785 files, 185 MB, mostly code | 1.14 | **0.26** | 5.2 | **1.5** |
-| 2246 files, 447 MB | 4.05 | **0.80** | 14.6 | **3.3** |
-| 1558 files, 438 MB, mostly resources | 1.74 | **0.83** | 13.1 | **2.1** |
+| 785 files, 185 MB, mostly code | 1.15 | **0.26** | 5.2 | **0.7** |
+| 2246 files, 447 MB | 4.17 | **0.81** | 14.5 | **1.6** |
+| 1558 files, 438 MB, mostly resources | 1.75 | **0.84** | 13.1 | **1.5** |
 
 Best of 3 on a Pentium G5420: two cores, and no instructions for SHA. The IPAs are compressed (`-z 1`),
-to about the same size.
+to about the same size: by zsign all over again, by rsign only where something has changed.
 
 **Odd apps are no problem**, or you are told what is.
 
@@ -76,7 +76,7 @@ rsign -k ... -m ... -o OUT.ipa [-z LEVEL] IN.ipa
 An app folder, or a single Mach-O file, is signed in place. `-k` can also be the private key alone, as
 PEM or DER, if the profile has the certificate. `-e` replaces the entitlements of the profile, `-R`
 leaves the profile out of the app, and `-z` is how hard to compress, from 0 (not at all) to 9. At 1, the
-default, files that did not change are copied from the old IPA as they are.
+default, all that did not change is copied from the old IPA as it is, the code of executables too.
 
 - Give the password in `RSIGN_PASSWORD` if there are others on the machine: they can see arguments.
 - An IPA is unpacked in `$TMPDIR` or `/tmp`. There must be room for the whole app.
@@ -155,6 +155,9 @@ For C there is [`include/rsign.h`](include/rsign.h). `cargo build --release` mak
 - Then the bundles are signed from the inside out. That takes a few hundredths of a second.
 - Checksums from unpacking are kept with each file, in an extended attribute, together with its size
   and time. What did not change is not read again, for signing or for packing.
+- From IPA to IPA, what did not change is not compressed again, not even the code of an executable. A
+  compressed file is a row of blocks. Signing changes the first bytes of an executable and those behind
+  its code, so only the blocks at both ends are new. The checksums show that all in between is the same.
 - On Apple systems CommonCrypto does the hashing, with the processor's own instructions. OpenSSL does it
   elsewhere, and makes the CMS signatures, as in zsign. PC processors without instructions for SHA
   (Intel's before 2021, mostly) hash four or eight pages of code at once.

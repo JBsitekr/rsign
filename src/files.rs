@@ -124,26 +124,35 @@ fn folder(root: &Path, rel: &[u8], stat: Stat) -> Res<Vec<Item>> {
         .collect()
 }
 
-/// A file's bytes: small files are read, big ones mapped (a mapping costs more than a small read).
-pub enum Bytes {
-    Read(Vec<u8>),
+/// Bytes in memory. Small files are read, big ones mapped (a mapping costs more than a small read).
+pub enum Bytes<'a> {
+    Own(Vec<u8>),
     Map(Mmap),
+    Lent(&'a [u8]),
+}
+
+impl Deref for Bytes<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Own(v) => v,
+            Bytes::Map(m) => m,
+            Bytes::Lent(b) => b,
+        }
+    }
 }
 
 /// An open file with all of its bytes.
 pub struct Whole {
     file: File,
     meta: Metadata,
-    bytes: Bytes,
+    pub bytes: Bytes<'static>,
 }
 
 impl Deref for Whole {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        match &self.bytes {
-            Bytes::Read(v) => v,
-            Bytes::Map(m) => m,
-        }
+        &self.bytes
     }
 }
 
@@ -159,7 +168,7 @@ impl Whole {
         let bytes = if meta.len() <= 256 << 10 {
             let mut v = vec![0; meta.len() as usize];
             file.read_exact(&mut v)?;
-            Bytes::Read(v)
+            Bytes::Own(v)
         } else {
             Bytes::Map(macho::map(&file)?)
         };

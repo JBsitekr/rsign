@@ -17,7 +17,7 @@ Sign an app folder (or a single Mach-O file) in place, or an IPA into a new one:
     -k  certificate and private key; or only the key (PEM or DER), if the profile has the certificate
     -e  entitlements to use instead of the profile's
     -R  leave the profile out of the app
-    -z  0 stored, 1 to 9 deflated (default 1: files that didn't change are copied from IN.ipa)
+    -z  0 stored, 1 to 9 deflated (default 1: what didn't change is copied from IN.ipa)
   The password can also come from RSIGN_PASSWORD.
   To change the app on the way:
     -b ID       bundle ID, also at the start of those of its extensions

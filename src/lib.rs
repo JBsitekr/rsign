@@ -21,6 +21,7 @@ mod apple_certs;
 pub mod bundle;
 pub mod capi;
 pub mod change;
+mod deflate;
 pub mod dylib;
 pub mod files;
 pub mod hash;

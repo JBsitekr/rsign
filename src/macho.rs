@@ -81,6 +81,15 @@ pub(crate) fn is_dylib(b: &[u8]) -> bool {
     is_macho(b) && slices(b).is_ok_and(|all| all.iter().all(|s| rd32(s.of(b), 12) == MH_DYLIB))
 }
 
+/// Where the signature of a file with one slice starts. Signing changes nothing between there and
+/// the load commands.
+pub(crate) fn code_end(b: &[u8]) -> Option<usize> {
+    match &slices(b).ok()?[..] {
+        [s] if s.off == 0 => Some(s.code_len),
+        _ => None,
+    }
+}
+
 /// The file's bytes, read as they are touched. Never written through: a full disk would then
 /// kill the process instead of giving an error.
 pub(crate) fn map(f: &File) -> io::Result<Mmap> {

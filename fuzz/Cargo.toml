@@ -19,6 +19,9 @@ openssl-sys = "0.9"
 plist = "~1.10.5"
 rsign = { path = ".." }
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [profile.release]
 debug = 1
 
@@ -39,6 +42,13 @@ bench = false
 [[bin]]
 name = "change"
 path = "fuzz_targets/change.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deflate"
+path = "fuzz_targets/deflate.rs"
 test = false
 doc = false
 bench = false

@@ -186,3 +186,67 @@ fn changed_after_unpacking() {
     let out = unpack(&t, "o2", &fs::read(&ipa).unwrap()).unwrap().join("Payload/T.app"); // checks every CRC
     assert!(fs::read(out.join("big.bin")).unwrap() == same_length);
 }
+
+fn random(seed: u64) -> impl Iterator<Item = u64> {
+    std::iter::successors(Some(seed), |x| {
+        let x = x ^ x << 13;
+        let x = x ^ x >> 7;
+        Some(x ^ x << 17)
+    })
+}
+
+/// Some tools deflate a file even if that makes it longer.
+#[test]
+fn stored_if_deflating_did_not_help() {
+    let t = Tmp::new();
+    let noise: Vec<u8> = random(1).take(50_000).flat_map(u64::to_le_bytes).collect();
+    let longer = Entry::deflated("Payload/T.app/noise", &noise);
+    assert!(longer.data.len() > noise.len());
+    let app = unpack(&t, "o", &zip(&[longer, Entry::deflated("Payload/T.app/text", &[b'x'; 5000])])).unwrap().join("Payload/T.app");
+    let new = t.path("new.ipa");
+    pack::write(&app, &new, 1, Some(&t.path("o.ipa")), None).unwrap();
+    verify::ipa_matches(&new, &app).unwrap();
+    let new = fs::read(&new).unwrap();
+    assert!(new.windows(noise.len()).any(|w| w == noise) && new.len() < noise.len() + 1000);
+}
+
+/// The code of executables that were signed is copied from the IPA, whatever it looks like.
+#[test]
+fn code_from_the_old_ipa() {
+    let t = Tmp::new();
+    let src = t.path("T.app");
+    put(&src, "Info.plist", &info("kr.test.app", "App"));
+    let exe = |s: Slice| {
+        let mut exe = s.build();
+        for (i, (b, x)) in exe[2000..s.code].as_chunks_mut().0.iter_mut().zip(random(s.code as u64)).enumerate() {
+            // every eighth 64 KB can't be deflated
+            *b = (if i >> 13 & 7 == 7 { x } else { x & 0x0f0f_3f3f_07ff_0f1f }).to_le_bytes();
+        }
+        exe
+    };
+    // one that has to grow and is written in parts, one with room, and one without a signature
+    let all = [("App", exe(Slice { code: 66 << 20, ..Slice::default() })), ("a.dylib", exe(Slice { code: 5_000_000, space: Some(60_000), ..Slice::dylib() })), ("b.dylib", exe(Slice { code: 700_000, ..Slice::dylib() }))];
+    all.iter().for_each(|(name, exe)| put(&src, name, exe));
+    let (old, new) = (t.path("old.ipa"), t.path("new.ipa"));
+    pack::write(&src, &old, 4, None, None).unwrap();
+    let old_ipa = fs::read(&old).unwrap();
+    let app = unpack(&t, "o", &old_ipa).unwrap().join("Payload/T.app");
+    assert!(rsign::dylib::inject(&app.join("App"), "@executable_path/a.dylib", true));
+    rsign::bundle::sign_folder(&app, &rsa().asset(), false).unwrap();
+    pack::write(&app, &new, 1, Some(&old), None).unwrap();
+    let new_ipa = fs::read(&new).unwrap();
+    let out = unpack(&t, "o2", &new_ipa).unwrap().join("Payload/T.app");
+    assert!(snapshot(&out) == snapshot(&app));
+    verify::verify(&out).unwrap();
+    // of App, a.dylib and b.dylib, which is the last one
+    let kept = |from_end: usize, new: &[u8]| new.windows(64).any(|w| w == &old_ipa[old_ipa.len() - from_end..][..64]);
+    assert_eq!([20 << 20, 1_500_000, 150_000].map(|at| kept(at, &new_ipa)), [true; 3]);
+    // a changed byte in the code: nothing of it is copied
+    let mut code = fs::read(app.join("a.dylib")).unwrap();
+    code[2_500_000] ^= 1;
+    fs::write(app.join("a.dylib"), &code).unwrap();
+    pack::write(&app, &new, 1, Some(&old), None).unwrap();
+    let new_ipa = fs::read(&new).unwrap();
+    let out = unpack(&t, "o3", &new_ipa).unwrap().join("Payload/T.app");
+    assert!(snapshot(&out) == snapshot(&app) && !kept(1_500_000, &new_ipa));
+}

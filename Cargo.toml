@@ -17,8 +17,9 @@ crate-type = ["cdylib", "rlib"]
 name = "rsign"
 path = "src/main.rs"
 
-[lints.clippy]
-unnecessary_cast = "allow" # mode_t and the like have other sizes on Apple systems
+[lints]
+clippy.unnecessary_cast = "allow" # mode_t and the like have other sizes on Apple systems
+rust.unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [dependencies]
 openssl = "0.10"

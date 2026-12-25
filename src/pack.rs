@@ -3,7 +3,8 @@
 //! Deflated (for exports).
 
 use crate::{
-    files::{self, Item, Kind, Stat, Whole},
+    deflate::{self, Kept, WINDOW},
+    files::{self, Bytes, Item, Kind, Stat, Whole},
     hash::{crc32, crc32_all},
     macho,
     sign::Res,
@@ -12,10 +13,10 @@ use crate::{
 use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 use std::{
-    borrow::Cow,
     collections::HashMap,
     fs::{self, File},
     io::{self, BufWriter, Write},
+    ops::Range,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{FileExt, MetadataExt},
@@ -330,6 +331,8 @@ struct Out<'a> {
     file: BufWriter<File>,
     part: PathBuf,
     to: &'a Path,
+    /// It replaces the IPA that the app came from
+    over: bool,
     pos: u64,
 }
 
@@ -341,9 +344,15 @@ pub fn part(to: &Path) -> PathBuf {
 }
 
 impl Out<'_> {
-    fn new(to: &Path) -> io::Result<Out<'_>> {
+    fn new<'a>(to: &'a Path, from: Option<&Path>) -> io::Result<Out<'a>> {
+        if fs::metadata(to).is_ok_and(|m| !m.is_file()) {
+            return Err(io::Error::other("not a regular file")); // but a folder, or /dev/null
+        }
         let part = part(to);
-        Ok(Out { file: BufWriter::with_capacity(1 << 20, File::create(&part)?), part, to, pos: 0 })
+        let _ = fs::remove_file(&part);
+        let file = BufWriter::with_capacity(1 << 20, File::create_new(&part)?);
+        let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        Ok(Out { file, part, to, over: from.is_some_and(|from| id(from) == id(to)), pos: 0 })
     }
 
     fn put(&mut self, b: &[u8]) -> io::Result<()> {
@@ -353,6 +362,11 @@ impl Out<'_> {
 
     fn finish(mut self) -> io::Result<()> {
         self.file.flush()?;
+        // A rename that replaces a file waits, on ext4, until all of the new one is on the disk. That
+        // takes much longer than all the rest, but the old file may be the only copy of the app.
+        if !self.over {
+            let _ = fs::remove_file(self.to);
+        }
         fs::rename(&self.part, self.to)?;
         self.part = PathBuf::new();
         Ok(())
@@ -368,9 +382,12 @@ impl Drop for Out<'_> {
 }
 
 /// Writes the IPA of `app` to `to`. `level` 0: stored, 1 to 9: deflated. `from`: the IPA that the
-/// app was unpacked from. At level 1, files that didn't change since are copied from it.
+/// app was unpacked from. At level 1, what didn't change since is copied from it.
 pub fn write(app: &Path, to: &Path, level: u32, from: Option<&Path>, progress: Progress) -> Res<()> {
-    let r = if level == 0 { write_stored(app, to, progress) } else { write_deflated(app, to, level.min(9), from.filter(|_| level == 1), progress) };
+    let r = Out::new(to, from).map_err(|e| format!("{}: {e}", to.display())).and_then(|out| match level {
+        0 => write_stored(app, out, progress),
+        _ => write_deflated(app, out, level.min(9), from.filter(|_| level == 1), progress),
+    });
     match &r {
         Ok(()) => progress.iter().for_each(|p| p(1.0)),
         Err(e) => note(e.clone()),
@@ -378,12 +395,12 @@ pub fn write(app: &Path, to: &Path, level: u32, from: Option<&Path>, progress: P
     r
 }
 
-fn write_stored(app: &Path, to: &Path, progress: Progress) -> Res<()> {
+fn write_stored(app: &Path, mut out: Out, progress: Progress) -> Res<()> {
     let start = Instant::now();
     let (s, times) = Stream::lay_out(app)?;
     let laid = start.elapsed().as_secs_f64();
+    let to = out.to;
     let bad = |e: io::Error| format!("{}: {e}", to.display());
-    let mut out = Out::new(to).map_err(bad)?;
     let mut report = Report { progress, total: s.size, done: 0, last: 0.0 };
     for p in &s.parts {
         match &p.piece {
@@ -409,8 +426,6 @@ fn write_stored(app: &Path, to: &Path, progress: Progress) -> Res<()> {
 
 /// Files are deflated in pieces of this size, each on its own core.
 const PIECE: usize = 1 << 20;
-/// How far back deflate can refer to.
-const WINDOW: usize = 32 << 10;
 /// Input that is deflated in memory before it is written.
 const BATCH: usize = 64 << 20;
 
@@ -423,19 +438,31 @@ struct Deflater<'a> {
 }
 
 impl<'a> Deflater<'a> {
-    /// The deflated bytes of a file that is still as it was unpacked. Fills in the entry.
-    fn unchanged(&self, e: &mut Entry) -> Option<&'a [u8]> {
-        let old = self.old.get(&e.name).filter(|old| old.size == e.size && e.known_crc() == Some(old.crc))?;
-        (e.crc, e.deflated, e.packed) = (old.crc, true, old.data.len() as u64);
-        Some(old.data)
+    /// The bytes for the archive of a file that is still as it was unpacked: those of the old IPA,
+    /// or the file itself if deflating it was no help. Fills in the entry; of any other file, the CRC.
+    fn unchanged(&self, e: &mut Entry) -> Res<Option<Bytes<'a>>> {
+        e.crc = e.known_crc().map_or_else(|| e.open().map(|f| crc32_all(&f)), Ok)?;
+        let Some(old) = self.old.get(&e.name).filter(|old| (old.size, old.crc) == (e.size, e.crc)) else {
+            return Ok(None);
+        };
+        e.deflated = (old.data.len() as u64) < old.size;
+        let data = if e.deflated { Bytes::Lent(old.data) } else { e.open()?.bytes };
+        e.packed = data.len() as u64;
+        Ok(Some(data))
     }
 
-    /// Deflates the piece of a file at `at`. Pieces put one after the other make one stream: each
-    /// may refer to the bytes before it, and all but the last end on a byte boundary.
-    fn piece(&self, file: &[u8], at: usize) -> Res<Vec<u8>> {
+    /// The code of an executable that was signed: it is still in the old IPA.
+    fn kept(&self, e: &Entry, file: &[u8]) -> Option<Kept<'a>> {
+        let old = self.old.get(&e.name)?;
+        deflate::kept(old.data, old.size as usize, old.crc, file, e.crc, macho::code_end(file)?)
+    }
+
+    /// Deflates a piece of a file. Pieces put one after the other make one stream: each may refer
+    /// to the bytes before it, and all but the last end on a byte boundary.
+    fn piece(&self, file: &[u8], part: Range<usize>) -> Res<Vec<u8>> {
         let mut c = self.spare.lock().unwrap().pop().unwrap_or_else(|| Compress::new(self.level, false));
-        let piece = &file[at..file.len().min(at + PIECE)];
-        let flush = if at + piece.len() == file.len() { FlushCompress::Finish } else { FlushCompress::Sync };
+        let (at, piece) = (part.start, &file[part.clone()]);
+        let flush = if part.end == file.len() { FlushCompress::Finish } else { FlushCompress::Sync };
         let mut out = Vec::with_capacity(piece.len() + piece.len() / 1000 + 64);
         (|| {
             c.reset();
@@ -453,64 +480,74 @@ impl<'a> Deflater<'a> {
         Ok(out)
     }
 
-    fn pieces(&self, file: &[u8], from: usize, to: usize) -> Res<Vec<Vec<u8>>> {
-        (from / PIECE..to.div_ceil(PIECE)).into_par_iter().with_max_len(1).map(|i| self.piece(file, i * PIECE)).collect()
+    fn pieces(&self, file: &[u8], part: Range<usize>) -> Res<Vec<Bytes<'a>>> {
+        let piece = |i: usize| self.piece(file, part.start + i * PIECE..part.end.min(part.start + (i + 1) * PIECE)).map(Bytes::Own);
+        (0..part.len().div_ceil(PIECE)).into_par_iter().with_max_len(1).map(piece).collect()
     }
 
     /// Fills in the entry's CRC and size, and returns its bytes for the archive: deflated if that helps.
-    fn pack(&self, e: &mut Entry) -> Res<Vec<Cow<'a, [u8]>>> {
+    fn pack(&self, e: &mut Entry) -> Res<Vec<Bytes<'a>>> {
         if !e.has_data() {
-            return Ok(vec![std::mem::take(&mut e.link).into()]);
+            return Ok(vec![Bytes::Own(std::mem::take(&mut e.link))]);
         }
-        if let Some(data) = self.unchanged(e) {
-            return Ok(vec![data.into()]);
+        if let Some(data) = self.unchanged(e)? {
+            return Ok(vec![data]);
         }
         let f = e.open()?;
-        e.crc = e.known_crc().unwrap_or_else(|| crc32_all(&f));
-        let mut pieces = self.pieces(&f, 0, f.len())?;
+        let pieces = match self.kept(e, &f) {
+            Some(k) => self.pieces(&f, 0..k.at.start)?.into_iter().chain(k.blocks).chain(self.pieces(&f, k.at.end..f.len())?).collect(),
+            None => self.pieces(&f, 0..f.len())?,
+        };
         e.packed = pieces.iter().map(|p| p.len() as u64).sum();
         e.deflated = e.packed < e.size;
         if !e.deflated {
             e.packed = e.size;
-            pieces = vec![f.to_vec()];
+            return Ok(vec![f.bytes]);
         }
-        Ok(pieces.into_iter().map(Cow::from).collect())
+        Ok(pieces)
     }
 
     /// A file too big to be held in memory: its header is written again once the packed size is known.
     fn pack_big(&self, e: &mut Entry, out: &mut Out, report: &mut Report) -> Res<()> {
         let bad = |x: io::Error| x.to_string();
         e.zip64 = e.size >= 0xf000_0000; // deflate can make a file a little longer
-        if let Some(data) = self.unchanged(e) {
+        if let Some(data) = self.unchanged(e)? {
             report.add(e.size);
-            return out.put(&e.local_header()).and_then(|_| out.put(data)).map_err(bad);
+            return out.put(&e.local_header()).and_then(|_| out.put(&data)).map_err(bad);
         }
         let f = e.open()?;
-        e.crc = e.known_crc().unwrap_or_else(|| crc32_all(&f));
         e.deflated = true;
         let header = e.local_header();
         out.put(&header).map_err(bad)?;
-        for from in (0..f.len()).step_by(BATCH) {
-            let to = f.len().min(from + BATCH);
-            for p in self.pieces(&f, from, to)? {
-                out.put(&p).map_err(bad)?;
-            }
-            report.add((to - from) as u64);
+        let mut deflate = |part: Range<usize>, out: &mut Out| {
+            part.clone().step_by(BATCH).try_for_each(|at| {
+                let part = at..part.end.min(at + BATCH);
+                self.pieces(&f, part.clone())?.iter().try_for_each(|p| out.put(p)).map_err(bad)?;
+                report.add(part.len() as u64);
+                Ok::<_, String>(())
+            })
+        };
+        if let Some(k) = self.kept(e, &f) {
+            deflate(0..k.at.start, out)?;
+            k.blocks.iter().try_for_each(|b| out.put(b)).map_err(bad)?;
+            deflate(k.at.end..f.len(), out)?;
+            report.add(k.at.len() as u64);
+        } else {
+            deflate(0..f.len(), out)?;
         }
         e.packed = out.pos - e.at - header.len() as u64;
         out.file.flush().and_then(|_| out.file.get_ref().write_all_at(&e.local_header(), e.at)).map_err(bad)
     }
 }
 
-fn write_deflated(app: &Path, to: &Path, level: u32, from: Option<&Path>, progress: Progress) -> Res<()> {
+fn write_deflated(app: &Path, mut out: Out, level: u32, from: Option<&Path>, progress: Progress) -> Res<()> {
+    let to = out.to;
     let bad = |e: io::Error| format!("{}: {e}", to.display());
     let from = from.map(|p| File::open(p).and_then(|f| macho::map(&f)).map_err(|e| format!("{}: {e}", p.display()))).transpose()?;
-    // one that is longer than the file itself was made by somebody up to no good
-    let old = from.iter().map(|m| zip::entries(m)).collect::<Res<Vec<_>>>()?.into_iter().flatten().filter(|e| e.deflated && (e.data.len() as u64) < e.size);
+    let old = from.iter().map(|m| zip::entries(m)).collect::<Res<Vec<_>>>()?.into_iter().flatten().filter(|e| e.deflated);
     // zlib-rs level 1 is a quick mode ~14% bigger than zlib's; its 2 matches zlib's 1 in size and is still faster
     let d = Deflater { level: Compression::new(level.max(2)), spare: Mutex::default(), old: old.map(|e| (e.rel.clone(), e)).collect() };
     let mut entries = list(app)?;
-    let mut out = Out::new(to).map_err(bad)?;
     let mut report = Report { progress, total: entries.iter().map(|e| e.size).sum(), done: 0, last: 0.0 };
     let mut rest = &mut entries[..];
     while !rest.is_empty() {
@@ -577,6 +614,11 @@ mod tests {
         }
         assert_eq!(s.read(s.size, &mut buf).unwrap(), 0);
         assert_eq!(s.read(u64::MAX, &mut buf).unwrap(), 0);
+        // an archive replaces a file, but nothing else
+        fs::write(t.0.join("old.ipa"), "x").unwrap();
+        write(&app, &t.0.join("old.ipa"), 0, None, None).unwrap();
+        assert!(fs::read(t.0.join("old.ipa")).unwrap() == whole);
+        assert!(write(&app, &app, 0, None, None).is_err() && !t.0.join("한글 & <A>.app.part").exists());
         // no half-written archive is left behind
         assert!(write(&t.0.join("none.app"), &t.0.join("x.ipa"), 1, None, None).is_err());
         assert!(!t.0.join("x.ipa").exists() && !t.0.join("x.ipa.part").exists());
@@ -589,7 +631,7 @@ mod tests {
         let app = t.0.join("A.app");
         fs::create_dir(&app).unwrap();
         let text = |n: usize| -> Vec<u8> { (0..n as u64).map(|i| b"some letters"[(i * i / 7 % 12) as usize]).collect() };
-        for (name, size) in [("same", 90_000), ("same big", BATCH + 5), ("changed", 90_000), ("changed later", 90_000), ("gone", 90_000)] {
+        for (name, size) in [("same", 90_000), ("same big", BATCH + 5), ("changed", 90_000), ("written again", 90_000), ("gone", 90_000)] {
             fs::write(app.join(name), text(size)).unwrap();
         }
         let (old, new) = (t.0.join("old.ipa"), t.0.join("new.ipa"));
@@ -597,7 +639,7 @@ mod tests {
         zip::extract(&old, &t.0, None).unwrap();
         let app = t.0.join("Payload/A.app");
         fs::remove_file(app.join("gone")).unwrap();
-        for (name, byte) in [("changed", b'x'), ("changed later", b's')] {
+        for (name, byte) in [("changed", b'x'), ("written again", b's')] {
             // of the same size
             let f = fs::OpenOptions::new().write(true).open(app.join(name)).unwrap();
             f.write_all_at(&[byte], 0).unwrap();
@@ -613,8 +655,10 @@ mod tests {
                 let of = |all: &[zip::Entry]| all.iter().find(|e| e.name().ends_with(name)).map(|e| e.data.to_vec());
                 of(&old) == of(&new)
             };
-            let known = files::recall(&app.join("same"), &files::tree(&app, Stat::Files).unwrap()[3]).is_some(); // not on every file system
-            assert_eq!([same("/same"), same("/same big"), same("/changed"), same("/new"), same("/gone")], [copied && known, copied && known, false, false, false], "{level}");
+            assert_eq!(["/same", "/same big", "/written again", "/changed", "/new", "/gone"].map(same), [copied, copied, copied, false, false, false], "{level}");
         }
+        // over the IPA that it is copied from
+        write(&app, &old, 1, Some(&old), None).unwrap();
+        crate::verify::ipa_matches(&old, &app).unwrap();
     }
 }
