@@ -1,0 +1,54 @@
+For tools/compare.sh, against zsign 1.1.3 (9299685). Two places where rsign does not do the same:
+
+- zsign writes the size of the last slice's __TEXT into the signature of every slice of a fat
+  file. rsign writes that of each slice.
+- zsign signs the executable of a bundle twice: as a loose file, and then with its bundle. If the
+  first signature is longer than the second, its end stays behind the second one in the file.
+  rsign signs it once, so the end of the app's old signature stays there.
+
+diff --git a/src/archo.cpp b/src/archo.cpp
+index 0ce2da0..09264f0 100644
+--- a/src/archo.cpp
++++ b/src/archo.cpp
+@@ -3,7 +3,6 @@
+ #include "archo.h"
+ #include "signing.h"
+ 
+-uint64_t ZArchO::s_uExecSegLimit = 0;
+ 
+ ZArchO::ZArchO()
+ {
+diff --git a/src/archo.h b/src/archo.h
+index 24c85d4..53c997b 100644
+--- a/src/archo.h
++++ b/src/archo.h
+@@ -57,5 +57,5 @@ public:
+ 	uint32_t		m_uHeaderSize;
+ 
+ private:
+-	static uint64_t s_uExecSegLimit;
++	uint64_t s_uExecSegLimit = 0;
+ };
+diff --git a/src/bundle.cpp b/src/bundle.cpp
+index 0c679a2..676c951 100644
+--- a/src/bundle.cpp
++++ b/src/bundle.cpp
+@@ -113,15 +113,17 @@ bool ZBundle::GetObjectsToSign(const string& strFolder, jvalue& jvInfo)
+ 		return depthA > depthB;
+ 	});
+ 	
++	set<string> setExecutables = { strFolder + "/" + jvInfo["bundle_executable"].as_string() };
+ 	for (const string& bundlePath : allBundles) {
+ 		jvalue jvNode;
+ 		if (GetSignFolderInfo(bundlePath, jvNode)) {
++			setExecutables.insert(bundlePath + "/" + jvNode["bundle_executable"].as_string());
+ 			jvInfo["folders"].push_back(jvNode);
+ 		}
+ 	}
+ 	
+ 	ZFile::EnumFolder(strFolder.c_str(), true, NULL, [&](bool bFolder, const string& strPath) {
+-		if (bFolder || string::npos != strPath.find(".dSYM") ||
++		if (bFolder || setExecutables.count(strPath) || string::npos != strPath.find(".dSYM") ||
+ 			string::npos != strPath.find("_WatchKitStub")) {
+ 			return false;
+ 		}

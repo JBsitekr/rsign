@@ -1,0 +1,188 @@
+//! Zips as other tools make them, and as an attacker would.
+
+mod common;
+
+use common::*;
+use rsign::{pack, verify, zip as ipa};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+fn unpack(t: &Tmp, name: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
+    let (from, to) = (t.path(&format!("{name}.ipa")), t.path(name));
+    fs::write(&from, data).unwrap();
+    ipa::extract(&from, &to, None).map(|_| to)
+}
+
+#[test]
+fn normal_archives() {
+    let t = Tmp::new();
+    let text = b"text ".repeat(1000);
+    let exe = Slice { code: 5_000_000, ..Slice::default() }.build();
+    let big = vec![9; 3_000_000];
+    let out = unpack(&t, "a", &zip(&[
+        Entry { data: vec![], size: 0, crc: 0, mode: 0o040755, ..Entry::stored("Payload/A.app/empty/", b"") },
+        Entry::deflated("Payload/A.app/t", &text),
+        Entry { mode: 0o100755, ..Entry::deflated("Payload/A.app/exe", &exe) },
+        Entry { mode: 0, ..Entry::deflated("Payload\\A.app\\windows", &big) },
+        Entry::stored("Payload/A.app/s", b"s"),
+        Entry::deflated("Payload/A.app/zero", b""),
+        Entry { method: 8, ..Entry::stored("Payload/A.app/nothing", b"") },
+        Entry::link("Payload/A.app/l", "empty"),
+        Entry::stored("__MACOSX/Payload/._A.app", b"junk"),
+    ])).unwrap().join("Payload/A.app");
+    for (f, want) in [("t", &text[..]), ("exe", &exe), ("windows", &big), ("s", b"s"), ("zero", b""), ("nothing", b"")] {
+        assert!(fs::read(out.join(f)).unwrap() == want, "{f}");
+    }
+    let mode = |f: &str| fs::metadata(out.join(f)).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode("exe"), mode("t")), (0o755, 0o644));
+    assert!(out.join("empty").is_dir() && fs::read_link(out.join("l")).unwrap() == Path::new("empty") && !t.path("a/__MACOSX").exists());
+}
+
+#[test]
+fn damaged_archives_are_errors() {
+    let t = Tmp::new();
+    let text = b"text ".repeat(1000);
+    let exe = Slice { code: 3_000_000, ..Slice::default() }.build();
+    let ok = Entry::deflated("a", &text);
+    let big = Entry::deflated("exe", &exe);
+    let cases = [
+        ("crc", vec![Entry { crc: 1, ..ok.clone() }]),
+        ("longer than said", vec![Entry { size: 100, ..ok.clone() }]),
+        ("shorter than said", vec![Entry { size: 5001, ..ok.clone() }]),
+        ("nothing there", vec![Entry { data: vec![], ..ok.clone() }, Entry { data: vec![], size: 5, ..ok.clone() }]),
+        ("cut off", vec![Entry { data: ok.data[..ok.data.len() / 2].to_vec(), ..ok.clone() }]),
+        ("noise", vec![Entry { data: vec![0xff; 50], ..ok.clone() }]),
+        ("stored with two sizes", vec![Entry { size: 3, ..Entry::stored("a", b"four") }]),
+        ("big: crc", vec![Entry { crc: 1, ..big.clone() }]),
+        ("big: longer", vec![Entry { size: big.size - 1, ..big.clone() }]),
+        ("big: shorter", vec![Entry { size: big.size + 1, ..big.clone() }]),
+        ("big: noise", vec![Entry { data: [&big.data[..5000], &[0xff; 5000]].concat(), ..big.clone() }]),
+        ("claims 4 GB", vec![Entry { size: 0xffff_fff0, ..ok.clone() }]),
+        ("encrypted", vec![Entry { flags: 1, ..ok.clone() }]),
+        ("method", vec![Entry { method: 12, ..ok.clone() }]),
+        ("same bytes twice", vec![Entry { data: vec![0; 5000], ..Entry::stored("a", &[0; 5000]) }, Entry { at: Some(0), ..Entry::stored("b", &[0; 5000]) }]),
+        ("file is also a folder", vec![Entry::stored("a", b"1"), Entry::stored("a/b", b"2")]),
+        ("no name", vec![Entry { at: Some(0xffff_ff00), ..Entry::stored("a", b"1") }]),
+    ];
+    for (i, (what, entries)) in cases.iter().enumerate() {
+        assert!(unpack(&t, &format!("{i}"), &zip(entries)).is_err(), "{what}");
+    }
+    let good = zip(&[ok, Entry::stored("b", b"b")]);
+    for n in 0..good.len() {
+        assert!(unpack(&t, "short", &good[..n]).is_err(), "{n}");
+    }
+}
+
+#[test]
+fn stays_in_the_destination() {
+    let t = Tmp::new();
+    put(&t.0, "outside/keep", b"mine");
+    for (i, name) in ["../outside/keep", "/etc/x", "a/../../outside/keep", "..\\outside\\keep", "a\0b", ".."].iter().enumerate() {
+        assert!(unpack(&t, &format!("n{i}"), &zip(&[Entry::stored(name, b"evil")])).is_err(), "{name:?}");
+    }
+    // links that lead out are left out; nothing is written through a link
+    let out = unpack(&t, "links", &zip(&[
+        Entry::link("abs", "/etc"),
+        Entry::link("up", "../outside"),
+        Entry::link("deep/up", "../../outside"),
+        Entry::link("step", "."),
+        Entry::link("trick", "step/../../outside"),
+        Entry::link("fine", "deep/file"),
+        Entry::stored("deep/file", b"f"),
+    ])).unwrap();
+    for bad in ["abs", "up", "deep/up", "trick"] {
+        assert!(fs::symlink_metadata(out.join(bad)).is_err(), "{bad}");
+    }
+    assert_eq!(fs::read(out.join("fine")).unwrap(), b"f");
+    let account = ipa::extract(&t.path("links.ipa"), &t.path("links2"), None).unwrap();
+    assert!(account.contains("left out: deep/up") && !account.contains("fine"), "{account}");
+    assert!(unpack(&t, "through", &zip(&[Entry::link("d", "../outside"), Entry::stored("d/keep", b"evil")])).is_ok());
+    assert!(unpack(&t, "through2", &zip(&[Entry::link("d", "e"), Entry::stored("d/keep", b"evil")])).is_err());
+    // a link that is already there
+    fs::create_dir_all(t.path("old")).unwrap();
+    std::os::unix::fs::symlink("../outside", t.path("old/d")).unwrap();
+    std::os::unix::fs::symlink("../outside/keep", t.path("old/f")).unwrap();
+    assert!(unpack(&t, "old", &zip(&[Entry::stored("d/keep", b"evil")])).is_err());
+    unpack(&t, "old", &zip(&[Entry::stored("f", b"new")])).unwrap();
+    assert_eq!(fs::read(t.path("old/f")).unwrap(), b"new");
+    assert_eq!(fs::read(t.path("outside/keep")).unwrap(), b"mine");
+}
+
+/// Names as a Korean or Chinese Windows writes them.
+#[test]
+fn names_that_are_not_utf8() {
+    let t = Tmp::new();
+    let korean = b"Payload/A.app/\xc7\xd1\xb1\xdb.txt"; // 한글.txt in CP949
+    let entry = Entry { name: korean.to_vec(), ..Entry::stored("", b"x") };
+    // WinRAR and others add the name in UTF-8. It counts if nobody has renamed the entry since.
+    let field = |of: &[u8], name: &str| [&[0x75, 0x70, name.len() as u8 + 5, 0, 1][..], &rsign::hash::crc32(0, of).to_le_bytes(), name.as_bytes()].concat();
+    let both = Entry { extra: [&[1, 0, 0, 0][..], &field(korean, "Payload/A.app/둘 다.txt")].concat(), ..entry.clone() };
+    let renamed = Entry { extra: field(b"old", "old"), ..Entry::stored("Payload/A.app/new", b"z") };
+    let out = unpack(&t, "a", &zip(&[entry.clone(), Entry::stored("Payload/A.app/한글.txt", b"y"), both, renamed])).unwrap();
+    let names: Vec<_> = snapshot(&out).into_iter().filter_map(|f| f.0.into_os_string().into_string().unwrap().strip_prefix("Payload/A.app/").map(str::to_string)).collect();
+    assert_eq!(names, ["new", "╟╤▒█.txt", "둘 다.txt", "한글.txt"]);
+    assert!(unpack(&t, "b", &zip(&[Entry { extra: field(korean, "../evil"), ..entry }])).is_err());
+}
+
+/// Some tools write more entries than the count has room for, without the newer end record.
+#[test]
+fn many_entries_without_zip64() {
+    let t = Tmp::new();
+    for n in [65535, 65536 + 3] {
+        // folders, so that nothing much is written: they are all the same
+        let data = zip(&vec![Entry::stored("d/", b""); n]);
+        unpack(&t, &format!("{n}"), &data).unwrap();
+        let mut wrong = data.clone();
+        let count = data.len() - 22 + 10;
+        wrong[count] ^= 1;
+        assert!(unpack(&t, "wrong", &wrong).is_err());
+    }
+}
+
+#[test]
+fn the_last_of_two_entries_counts() {
+    let t = Tmp::new();
+    let out = unpack(&t, "a", &zip(&[Entry::stored("x", b"first"), Entry::stored("./x", b"second")])).unwrap();
+    assert_eq!(fs::read(out.join("x")).unwrap(), b"second");
+}
+
+/// Signed app → IPA → unpacked: still right, both ways of writing.
+#[test]
+fn there_and_back() {
+    let t = Tmp::new();
+    let app = t.path("T.app");
+    sample_app(&app);
+    rsign::bundle::sign_folder(&app, &rsa().asset(), false).unwrap();
+    for level in [0, 1, 9] {
+        let ipa = t.path(&format!("{level}.ipa"));
+        pack::write(&app, &ipa, level, None, None).unwrap();
+        verify::ipa_matches(&ipa, &app).unwrap();
+        let out = unpack(&t, &format!("o{level}"), &fs::read(&ipa).unwrap()).unwrap();
+        assert_eq!(snapshot(&out.join("Payload/T.app")), snapshot(&app));
+        verify::verify(&out.join("Payload/T.app")).unwrap();
+    }
+    // a change after the plan is an error, not a broken archive
+    let plan = pack::Stream::plan(&app).unwrap();
+    fs::write(app.join("big.bin"), b"short").unwrap();
+    let mut buf = vec![0; plan.size as usize];
+    assert!(plan.read(0, &mut buf).is_err());
+}
+
+/// The checksums kept from unpacking must never hide a change.
+#[test]
+fn changed_after_unpacking() {
+    let t = Tmp::new();
+    let src = t.path("T.app");
+    sample_app(&src);
+    let ipa = t.path("a.ipa");
+    pack::write(&src, &ipa, 1, None, None).unwrap();
+    let app = unpack(&t, "o", &fs::read(&ipa).unwrap()).unwrap().join("Payload/T.app");
+    let same_length = vec![8; 300_000];
+    fs::write(app.join("big.bin"), &same_length).unwrap();
+    rsign::dylib::inject(&app.join("App"), "@rpath/x.dylib", true);
+    rsign::bundle::sign_folder(&app, &rsa().asset(), false).unwrap();
+    verify::verify(&app).unwrap();
+    pack::write(&app, &ipa, 0, None, None).unwrap();
+    verify::ipa_matches(&ipa, &app).unwrap();
+    let out = unpack(&t, "o2", &fs::read(&ipa).unwrap()).unwrap().join("Payload/T.app"); // checks every CRC
+    assert!(fs::read(out.join("big.bin")).unwrap() == same_length);
+}

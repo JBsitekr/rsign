@@ -1,0 +1,73 @@
+[package]
+name = "rsign-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+libfuzzer-sys = "0.4"
+foreign-types = "0.3"
+openssl = "0.10"
+openssl-sys = "0.9"
+plist = "~1.10.5"
+rsign = { path = ".." }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "macho"
+path = "fuzz_targets/macho.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "app"
+path = "fuzz_targets/app.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipa"
+path = "fuzz_targets/ipa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plist"
+path = "fuzz_targets/plist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity"
+path = "fuzz_targets/identity.rs"
+test = false
+doc = false
+bench = false
+
+# writes files to start from into corpus/
+[[bin]]
+name = "seeds"
+path = "seeds.rs"
+test = false
+doc = false
+bench = false

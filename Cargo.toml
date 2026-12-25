@@ -1,0 +1,46 @@
+[package]
+name = "rsign"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Signs iOS apps on Linux, macOS and iOS: zsign's engine in Rust"
+repository = "https://github.com/JBsitekr/rsign"
+keywords = ["ios", "codesign", "ipa", "mach-o", "zsign"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+name = "rsign"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rsign"
+path = "src/main.rs"
+
+[lints.clippy]
+unnecessary_cast = "allow" # mode_t and the like have other sizes on Apple systems
+
+[dependencies]
+openssl = "0.10"
+openssl-sys = "0.9"
+# "stream" lets untrusted plists be read with limits (see plists.rs); it may change with a minor version
+plist = { version = "~1.10.5", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
+base64 = "0.23"
+memmap2 = "0.9"
+rayon = "1"
+foreign-types = "0.3"
+libc = "0.2"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1.5.6"
+# half as fast again as zlib-rs, but only for output that is in memory as a whole
+libdeflater = "1.25"
+
+# the tests hash and compress a lot
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
