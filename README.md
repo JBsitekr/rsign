@@ -109,6 +109,7 @@ rsign -k ... -m ... -b com.example.second -n "Second one" -l tweak.dylib -o OUT.
   right.
 - zsign damages other texts in Info.plist: `&` becomes `&amp;`, and line breaks are gone.
 - background tasks named after the app keep working, and extensions get the new version too.
+- kinds of extensions that the app itself defines, as it can since iOS 26, are renamed with it.
 
 ### Other commands
 

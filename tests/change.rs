@@ -290,3 +290,27 @@ fn an_extension_with_a_foreign_id() {
     Changes { id: Some("kr.test.app".into()), ..Changes::default() }.apply(&app).unwrap();
     assert!(!sign_folder(&app, &rsa().asset(), false).unwrap().contains("refuse"));
 }
+
+/// An app can take extensions of a kind of its own. The kind is named after the app: in a file of
+/// the app, and in each extension that is one.
+#[test]
+fn kinds_of_extensions_that_the_app_defines() {
+    let t = Tmp::new();
+    let app = t.path("T.app");
+    sample_app(&app);
+    let kinds = ["kr.test.app.filters", "kr.test.apple.filters", "com.apple.widgetkit-extension"];
+    for (name, kind) in ["A", "B", "C"].iter().zip(kinds) {
+        let at = app.join(format!("Extensions/{name}.appex"));
+        put(&at, "Info.plist", &info(&format!("kr.test.app.{name}"), name));
+        put(&at, name, &Slice::default().build());
+        more(&at, &[("EXAppExtensionAttributes", dictionary(&[("EXExtensionPointIdentifier", kind.into())]).into())]);
+    }
+    let points = |ids: [&str; 2]| dictionary(&ids.map(|id| (id, dictionary(&[("EXExtensionPointName", "filters".into())]).into())));
+    put(&app, "Extensions/App.appexpt", &plists::write(&points([kinds[0], kinds[1]]).into()));
+    put(&app, "Extensions/damaged.appexpt", b"<plist>");
+    Changes { id: Some("n.m".into()), ..Changes::default() }.apply(&app).unwrap();
+    let kind = |name| read(&app.join(format!("Extensions/{name}.appex/Info.plist")))["EXAppExtensionAttributes"].as_dictionary().unwrap()["EXExtensionPointIdentifier"].clone();
+    assert_eq!(["A", "B", "C"].map(kind), ["n.m.filters", kinds[1], kinds[2]].map(Value::from));
+    assert_eq!(read(&app.join("Extensions/App.appexpt")), points(["n.m.filters", kinds[1]]));
+    assert_eq!(fs::read(app.join("Extensions/damaged.appexpt")).unwrap(), b"<plist>");
+}

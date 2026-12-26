@@ -203,6 +203,7 @@ impl Changes {
                 follow(info.get_mut("WKCompanionAppBundleIdentifier"));
                 let attributes = info.get_mut("NSExtension").and_then(|v| v.as_dictionary_mut()?.get_mut("NSExtensionAttributes"));
                 follow(attributes.and_then(|v| v.as_dictionary_mut()?.get_mut("WKAppBundleIdentifier")));
+                follow(info.get_mut("EXAppExtensionAttributes").and_then(|v| v.as_dictionary_mut()?.get_mut("EXExtensionPointIdentifier")));
                 // iOS refuses extensions that are not named after the app. Somebody changed only its ID before.
                 let stray = info.get("CFBundleIdentifier").and_then(Value::as_string).filter(|id| followed(id, new, new).is_none());
                 if let Some(id) = stray.filter(|_| std::str::from_utf8(&i.rel).is_ok_and(bundle::is_extension)) {
@@ -218,6 +219,15 @@ impl Changes {
             }
             if info != before {
                 files::write_nofollow(&path, &plists::write(&info.into()))?;
+            }
+        }
+        // the kinds of extensions that the app itself defines are named after it
+        for i in items.iter().filter(|i| i.kind == Kind::File && i.rel.ends_with(b".appexpt")) {
+            let path = i.path(app);
+            let (Some(new), Some(before)) = (&self.id, dictionary(&path)) else { continue };
+            let points: Dictionary = before.iter().map(|(id, v)| (followed(id, old, new).unwrap_or_else(|| id.clone()), v.clone())).collect();
+            if points != before {
+                files::write_nofollow(&path, &plists::write(&points.into()))?;
             }
         }
         Ok(())
