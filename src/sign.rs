@@ -87,8 +87,11 @@ impl Asset {
         } else if let Ok(key) = PKey::private_key_from_der(p12) {
             (key, None, None)
         } else {
+            let old = |e: &ErrorStack| e.errors().iter().any(|e| e.reason() == Some("unsupported"));
             // a p12 without a password opens whatever was typed, as in p12_password_ok
-            let parsed = parse_p12(p12, password).or_else(|e| if password.is_empty() { Err(e) } else { parse_p12(p12, "") }).map_err(|e| format!("p12: wrong password, or a damaged file ({e})"))?;
+            let parsed = parse_p12(p12, password).or_else(|e| parse_p12(p12, "").map_err(|again| if old(&again) { again } else { e })).map_err(|e| {
+                format!("p12: {} ({e})", if old(&e) { "its old encryption needs the \"legacy\" module of OpenSSL, which is missing here" } else { "wrong password, or a damaged file" })
+            })?;
             (parsed.pkey.ok_or("no private key in p12")?, parsed.cert, parsed.ca)
         };
         let matches = |c: &X509| c.public_key().map(|k| k.public_eq(&key)).unwrap_or(false);
@@ -161,6 +164,12 @@ impl Asset {
         }
         let ent = plists::read(&self.entitlements).map_err(|e| format!("entitlements plist: {e}"))?;
         let ent = ent.as_dictionary().ok_or("entitlements plist: not a dictionary")?;
+        // they go into the signature as they are
+        let text = String::from_utf8_lossy(&self.entitlements);
+        let ends = || text.rsplit_once("</plist").is_some_and(|(_, rest)| rest.trim_start().starts_with('>'));
+        if !text.contains("<dict") || (text.contains("<plist") && !ends()) {
+            return Err("entitlements plist: not XML, or cut off".into());
+        }
         let hashed = |magic, body: &[u8]| {
             let b = blob(magic, body);
             let hash = hash::sha256(&b);

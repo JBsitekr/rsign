@@ -3,6 +3,7 @@
 // Strings are UTF-8 and NUL-terminated. A `char *` that is returned is freed with rsign_free_string.
 // `err` receives a message of at most `err_len` bytes, NUL included; it may be NULL.
 // Every function may be called from any thread. Most of the work happens on threads of its own.
+// Nothing else may change an app while a function works on it: that is noticed mostly, but not always.
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -61,7 +62,7 @@ char *rsign_list_dylibs(const char *exe);
 /// Adds one to every slice, or makes the one that is there weak or strong. False if there is no room.
 bool rsign_inject_dylib(const char *exe, const char *dylib, bool weak);
 bool rsign_remove_dylibs(const char *exe, const char *const *names, size_t count);
-/// False if a slice doesn't load `old_path`, or has no room for `new_path`.
+/// False, and nothing is changed, if no slice loads `old_path`, or one has no room for `new_path`.
 bool rsign_change_dylib_path(const char *exe, const char *old_path, const char *new_path);
 
 // MARK: Is the certificate revoked?

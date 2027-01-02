@@ -9,12 +9,12 @@ use crate::{
 };
 use memmap2::{Mmap, MmapOptions};
 use std::{
+    fmt::Display,
     fs::{self, File, OpenOptions},
     io,
     ops::Range,
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
 };
 
 const MH_MAGIC: u32 = 0xfeedface;
@@ -76,6 +76,15 @@ pub(crate) fn readable(path: &Path) -> bool {
     File::open(path).and_then(|f| map(&f)).is_ok_and(|m| is_macho(&m) && slices(&m).is_ok())
 }
 
+pub(crate) const NO_ROOM: &str = "no room for a signature, or a damaged file";
+
+/// Can room for a signature be made in this file? There may be some, but not enough. `cut`: there is
+/// going to be room for its load command, as others are taken out.
+pub(crate) fn has_room(path: &Path, cut: bool) -> bool {
+    let grows = |m: &[u8], s: Slice| grow(s.of(m), &Slice { cmds_free: if cut { 16 } else { s.cmds_free }, ..s }, 0).is_some();
+    File::open(path).and_then(|f| map(&f)).is_ok_and(|m| slices(&m).is_ok_and(|all| all.into_iter().all(|s| grows(&m, s))))
+}
+
 /// Is this a file that apps can load?
 pub(crate) fn is_dylib(b: &[u8]) -> bool {
     is_macho(b) && slices(b).is_ok_and(|all| all.iter().all(|s| rd32(s.of(b), 12) == MH_DYLIB))
@@ -130,6 +139,11 @@ impl Slice {
         let (vmsize, start, size) = (word(0), word(1), word(2));
         let end = self.code_len as u64 + rd32(s, cs + 12) as u64;
         start <= self.code_len as u64 && start.checked_add(size).is_some_and(|e| end <= e && e <= self.len as u64) && size <= vmsize
+    }
+
+    /// The Info.plist in the file itself, for one without a bundle around it; mostly there is none.
+    pub(crate) fn info_plist<'a>(&self, file: &'a [u8]) -> &'a [u8] {
+        &self.of(file)[self.info_plist.clone()]
     }
 
     /// The code and the signature behind it, if there is one.
@@ -292,6 +306,12 @@ impl Header {
         self.commands().last().map_or(self.size, |(at, _, size)| at + size)
     }
 
+    /// Is there room for `more` bytes of load commands, and for the one of a signature?
+    pub(crate) fn has_room(&self, more: usize) -> bool {
+        let signed = self.commands().iter().any(|c| c.1 == LC_CODE_SIGNATURE);
+        self.end() + more + if signed { 0 } else { 16 } <= self.bytes.len()
+    }
+
     /// Says so in the header: `more` commands than before, ending at `end`.
     pub(crate) fn set_end(&mut self, more: i32, end: usize) {
         let n = rd32(&self.bytes, 16).wrapping_add_signed(more);
@@ -307,31 +327,43 @@ pub(crate) fn headers(f: &File) -> Option<Vec<Header>> {
     Some(all.iter().map(|s| Header { at: s.off as u64, size: s.header_size, bytes: s.of(&m)[..s.cmds_end + s.cmds_free].to_vec() }).collect())
 }
 
-/// Changed headers, still to be written to their file.
+/// The headers of a file that are different now, still to be written to it.
 pub(crate) struct Edited {
     path: PathBuf,
-    file: File,
     all: Vec<Header>,
 }
 
 impl Edited {
-    /// None if `change` failed on the header of one slice.
-    pub(crate) fn new(path: &Path, change: impl FnMut(&mut Header) -> bool) -> Option<Edited> {
-        let file = files::open_to_change(path).ok()?;
-        let mut all = headers(&file)?;
-        all.iter_mut().all(change).then(|| Edited { path: path.into(), file, all })
+    /// `change` says whether there was room for it. Err if not in every slice.
+    pub(crate) fn new(path: &Path, change: impl FnMut(&mut Header) -> bool) -> Res<Edited> {
+        let bad = |what: &dyn Display| format!("{}: {what}", path.display());
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).map_err(|e| bad(&e))?;
+        let read = || headers(&file).ok_or_else(|| bad(&"damaged Mach-O file"));
+        let (old, mut all) = (read()?, read()?);
+        all.iter_mut().all(change).then_some(()).ok_or_else(|| bad(&"no room for another load command"))?;
+        let mut old = old.into_iter();
+        all.retain(|h| old.next().is_none_or(|old| old.bytes != h.bytes));
+        Ok(Edited { path: path.into(), all })
     }
 
-    pub(crate) fn write(self) -> Res<()> {
-        files::forget(&self.file);
-        self.all.iter().try_for_each(|h| self.file.write_all_at(&h.bytes, h.at)).map_err(|e| format!("{}: {e}", self.path.display()))
+    /// Changes all of these files, or none if one can't be opened for that. One in which nothing is
+    /// different isn't touched.
+    pub(crate) fn write(files: Vec<Edited>) -> Res<()> {
+        let mut open = Vec::new();
+        for e in files.iter().filter(|e| !e.all.is_empty()) {
+            open.push((e, files::open_to_change(&e.path).map_err(|x| format!("{}: {x}", e.path.display()))?));
+        }
+        open.iter().try_for_each(|(e, file)| {
+            files::forget(file);
+            e.all.iter().try_for_each(|h| file.write_all_at(&h.bytes, h.at)).map_err(|x| format!("{}: {x}", e.path.display()))
+        })
     }
 }
 
 /// Runs `change` on the header of every slice, then writes them back; none of them if one failed.
 /// This breaks the signature, if there is one.
 pub fn edit(path: &Path, change: impl FnMut(&mut Header) -> bool) -> bool {
-    Edited::new(path, change).is_some_and(|e| e.write().is_ok())
+    Edited::new(path, change).is_ok_and(|e| Edited::write(vec![e]).is_ok())
 }
 
 // MARK: Signing
@@ -359,7 +391,8 @@ fn grow(s: &[u8], sl: &Slice, need: usize) -> Option<Grown> {
     let start = if seg64 { rd64(&h, le + 40) } else { rd32(&h, le + 32) as u64 };
     let size = (new_len as u64).checked_sub(start).filter(|_| start <= code as u64)?;
     let old = if seg64 { rd64(&h, le + 32) as u32 } else { rd32(&h, le + 28) };
-    let vmsize = byte_align(old.checked_add(new_len - len)?, 4096)?.max((size as u32).checked_next_multiple_of(4096)?);
+    // one that no file can have doesn't count
+    let vmsize = old.checked_add(new_len - len).and_then(|n| byte_align(n, 4096)).unwrap_or(0).max((size as u32).checked_next_multiple_of(4096)?);
     if seg64 {
         wr64(&mut h, le + 32, vmsize as u64);
         wr64(&mut h, le + 48, size);
@@ -392,6 +425,8 @@ struct Part<'a> {
     seal: Seal<'a>,
     /// Hashes of the pages and CRC of all code
     pages: (Vec<u8>, u32),
+    /// SHA-256 of Info.plist
+    info: [u8; 32],
     /// If the file has no room for the signature
     grown: Option<Grown>,
 }
@@ -403,7 +438,6 @@ pub struct Draft<'a> {
     map: Mmap,
     slices: Vec<Slice>,
     parts: Vec<Part<'a>>,
-    info: [u8; 32],
     /// The hashes of the whole signed file are wanted, for the bundle around it
     whole: bool,
     /// Those hashes up to the signature. A hash can't be split between cores and is slow on a big
@@ -422,15 +456,10 @@ pub fn draft<'a>(path: &Path, asset: &'a Asset, bundle: Option<(&str, [u8; 32])>
     }
     let map = map(&file).map_err(bad)?;
     let slices = slices(&map)?;
-    let (id, info) = match bundle {
-        Some((id, info)) => (id.to_string(), info),
-        None => {
-            let plist = &slices[0].of(&map)[slices[0].info_plist.clone()];
-            let id = plists::read(plist).ok().and_then(|v| Some(v.as_dictionary()?.get("CFBundleIdentifier")?.as_string()?.to_string()));
-            let id = id.filter(|s| !s.is_empty() && !s.contains('\0')).unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into());
-            (id, if plist.is_empty() { [0; 32] } else { hash::sha256(plist) })
-        }
-    };
+    let id = bundle.map(|b| b.0.to_string()).unwrap_or_else(|| {
+        let id = plists::read(slices[0].info_plist(&map)).ok().and_then(|v| Some(v.as_dictionary()?.get("CFBundleIdentifier")?.as_string()?.to_string()));
+        id.filter(|s| !s.is_empty() && !s.contains('\0')).unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into())
+    });
     let seals = slices.iter().map(|s| Seal::new(asset, &Slip { id: &id, code_len: s.code_len as u32, exec_seg_limit: s.exec_seg_limit, is_execute: s.is_execute })).collect::<Res<Vec<_>>>()?;
     // if one slice has no room, zsign makes room in all of them; iOS wants it in __LINKEDIT
     let growing = slices.iter().zip(&seals).any(|(s, seal)| seal.size() > s.space || !s.linkedit_fits(&map));
@@ -438,7 +467,7 @@ pub fn draft<'a>(path: &Path, asset: &'a Asset, bundle: Option<(&str, [u8; 32])>
     let (mut parts, mut start) = (Vec::new(), None);
     for (s, seal) in slices.iter().zip(seals) {
         let code = s.of(&map);
-        let grown = if growing { Some(grow(code, s, seal.size()).ok_or_else(|| format!("{}: no room for a signature, or a damaged file", path.display()))?) } else { None };
+        let grown = if growing { Some(grow(code, s, seal.size()).ok_or_else(|| format!("{}: {NO_ROOM}", path.display()))?) } else { None };
         let head = grown.as_ref().map_or(&[][..], |g| &g.head);
         let begin = || {
             let mut h = Hasher::default();
@@ -449,9 +478,10 @@ pub fn draft<'a>(path: &Path, asset: &'a Asset, bundle: Option<(&str, [u8; 32])>
         };
         let (pages, begun) = rayon::join(|| hash::pages(head, code, s.code_len), || early.then(begin));
         start = begun;
-        parts.push(Part { seal, pages, grown });
+        let info = bundle.map_or_else(|| Some(s.info_plist(&map)).filter(|p| !p.is_empty()).map_or([0; 32], hash::sha256), |b| b.1);
+        parts.push(Part { seal, pages, info, grown });
     }
-    Ok(Draft { path: path.into(), map, slices, parts, info, whole, start })
+    Ok(Draft { path: path.into(), map, slices, parts, whole, start })
 }
 
 impl Draft<'_> {
@@ -471,12 +501,12 @@ impl Draft<'_> {
     /// file whose slices must move is built next to the old one. So a file whose signing was cut
     /// off can simply be signed again.
     pub fn sign(self, resources: [u8; 32]) -> Res<Option<Sums>> {
-        let Draft { path, map, slices, parts, info, whole, start } = self;
+        let Draft { path, map, slices, parts, whole, start } = self;
         let bad = |e: io::Error| format!("{}: {e}", path.display());
         let (mut blobs, mut grown, mut crc) = (Vec::new(), Vec::new(), 0);
         for (s, p) in slices.iter().zip(parts) {
             crc = p.pages.1;
-            let blob = p.seal.finish(&p.pages.0, &info, &resources)?;
+            let blob = p.seal.finish(&p.pages.0, &p.info, &resources)?;
             if s.code_len + blob.len() > p.grown.as_ref().map_or(s.len, |g| g.len as usize) {
                 return Err(format!("{}: signature longer than expected", path.display()));
             }
@@ -509,9 +539,6 @@ fn is_thin(slices: &[Slice], growing: bool) -> bool {
     slices.len() == 1 && (growing || slices[0].off == 0)
 }
 
-/// Start of the name of a file that is being built next to the one it will replace.
-pub(crate) const PART: &str = ".rsign-";
-
 /// `grown`: empty if every signature fits where the old one was.
 fn write(path: &Path, file: &File, map: &[u8], all: &[Slice], grown: &[Grown], blobs: &[Vec<u8>]) -> io::Result<()> {
     if grown.is_empty() {
@@ -528,11 +555,8 @@ fn write(path: &Path, file: &File, map: &[u8], all: &[Slice], grown: &[Grown], b
             let _ = file.set_len(map.len() as u64);
         });
     }
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let part = path.with_file_name(format!("{PART}{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let _ = fs::remove_file(&part);
+    let (part, out) = files::part(path)?;
     (|| {
-        let out = OpenOptions::new().write(true).create_new(true).open(&part)?;
         out.set_permissions(file.metadata()?.permissions())?;
         // same header fields; slices at 16K steps, with zsign's extra step where they already fit
         const STEP: u64 = 16384;

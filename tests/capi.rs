@@ -134,7 +134,9 @@ fn nothing_given() {
         assert!(!rsign_sign(null(), null(), null(), null(), null(), false, 0, null_mut(), 0));
         assert!(!rsign_extract_ipa(null(), null(), None, null_mut(), null_mut(), 0));
         assert!(!rsign_write_ipa(null(), null(), -5, None, null_mut()));
-        assert!(rsign_plan_ipa(null(), null_mut(), null_mut()).is_null());
+        for failed in [rsign_write_ipa(null(), null(), 1, None, null_mut()), !rsign_plan_ipa(null(), null_mut(), null_mut()).is_null()] {
+            assert!(!failed && take(rsign_last_timing()).unwrap() == "missing path");
+        }
         assert_eq!(rsign_read_ipa(null(), 0, null_mut(), 0), -1);
         assert!(!rsign_p12_check(null(), null()) && !rsign_inject_dylib(null(), null(), true) && !rsign_change_dylib_path(null(), null(), null()));
         assert!(!rsign_remove_dylibs(null(), null(), 3) && !rsign_remove_dylibs(null(), null(), 0));

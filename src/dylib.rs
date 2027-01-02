@@ -1,7 +1,7 @@
 //! Load commands of an executable: list, inject, remove, rename dylibs.
 //! Every slice of a fat file is changed. InjectDylib and RemoveDylibs in zsign's archo.cpp.
 
-use crate::macho::{self, edit, rd32, wr32, Header, LC_CODE_SIGNATURE, LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB};
+use crate::macho::{self, edit, rd32, wr32, Header, LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB};
 use std::{collections::BTreeSet, fs::File, path::Path};
 
 const DYLIB_COMMAND: usize = 24; // sizeof(dylib_command)
@@ -22,6 +22,12 @@ pub fn list(path: &Path) -> Option<Vec<String>> {
     Some(all.iter().flat_map(dylibs).map(|d| d.2).collect())
 }
 
+/// Do the load commands of this file, of whatever kind, have `name` in them?
+pub(crate) fn names(path: &Path, name: &str) -> bool {
+    let all = File::open(path).ok().and_then(|f| macho::headers(&f)).unwrap_or_default();
+    all.iter().any(|h| h.bytes.windows(name.len()).any(|w| w == name.as_bytes()))
+}
+
 /// Adds LC_LOAD_(WEAK_)DYLIB, or switches the kind of an existing one. False if there is no room.
 /// zsign writes the command even when it can't tell how much room there is; here it must fit in
 /// front of the first section's data, so code is never overwritten. A file that was never signed
@@ -33,11 +39,10 @@ pub(crate) fn add(h: &mut Header, dylib: &str, weak: bool) -> bool {
         return true;
     }
     let size = DYLIB_COMMAND + dylib.len() + (8 - dylib.len() % 8); // zsign's padding: 1-8 zero bytes
-    let end = h.end();
-    let kept = if h.commands().iter().any(|c| c.1 == LC_CODE_SIGNATURE) { 0 } else { 16 };
-    if h.bytes.len() < end + size + kept {
+    if !h.has_room(size) {
         return false;
     }
+    let end = h.end();
     let room = &mut h.bytes[end..end + size];
     room.fill(0);
     for (i, v) in [kind, size as u32, DYLIB_COMMAND as u32, 2].into_iter().enumerate() {
@@ -71,24 +76,22 @@ pub fn remove(path: &Path, names: &BTreeSet<String>) -> bool {
     })
 }
 
-/// Renames a dylib in place (the command keeps its size). True if every slice had it and had room;
-/// slices without it stay as they are.
+/// Renames a dylib in every slice that loads it, in place (the command keeps its size). False, and
+/// nothing is changed, if none does or one has no room for the new name.
 pub fn change(path: &Path, old: &str, new: &str) -> bool {
-    let mut every = true;
+    let (mut found, room) = (false, new.len() + ((8 - new.len() % 8) % 8).max(1));
     let written = edit(path, |h| {
-        let found: Vec<_> = dylibs(h).into_iter().filter(|d| d.2 == old).collect();
-        let room = new.len() + ((8 - new.len() % 8) % 8).max(1);
-        if found.is_empty() || found.iter().any(|(_, size, _)| DYLIB_COMMAND + room > *size) {
-            every = false;
-            return true;
-        }
-        for (p, ..) in found {
+        for (p, size, _) in dylibs(h).into_iter().filter(|d| d.2 == old) {
+            if DYLIB_COMMAND + room > size {
+                return false;
+            }
             wr32(&mut h.bytes, p + 8, DYLIB_COMMAND as u32);
             let name = &mut h.bytes[p + DYLIB_COMMAND..][..room];
             name.fill(0);
             name[..new.len()].copy_from_slice(new.as_bytes());
+            found = true;
         }
         true
     });
-    written && every
+    written && found
 }

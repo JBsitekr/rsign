@@ -14,6 +14,7 @@ use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 use std::{
     collections::HashMap,
+    fmt::Display,
     fs::{self, File},
     io::{self, BufWriter, Write},
     ops::Range,
@@ -37,6 +38,7 @@ struct Entry {
     dos: [u8; 4],
     crc: u32,
     deflated: bool,
+    lent: bool,  // its bytes come from the old IPA, not from the file
     packed: u64, // size in the archive
     at: u64,     // where its local header is
     zip64: bool,
@@ -59,7 +61,8 @@ fn dos_time(t: i64) -> [u8; 4] {
 fn list(app: &Path) -> Res<Vec<Entry>> {
     let bad = |e: io::Error| format!("{}: {e}", app.display());
     let meta = fs::metadata(app).map_err(bad)?;
-    let folder = app.file_name().filter(|_| meta.is_dir()).ok_or_else(|| format!("{}: not an app folder", app.display()))?;
+    let whole = app.canonicalize().map_err(bad)?; // "." has no name
+    let folder = app.file_name().or(whole.file_name()).filter(|_| meta.is_dir()).ok_or_else(|| format!("{}: not an app folder", app.display()))?;
     let mut last = (meta.mtime(), dos_time(meta.mtime())); // most files are from the same second
     let dir = |name: &[u8], mode: u32| Entry {
         name: name.to_vec(),
@@ -70,6 +73,7 @@ fn list(app: &Path) -> Res<Vec<Entry>> {
         dos: last.1,
         crc: 0,
         deflated: false,
+        lent: false,
         packed: 0,
         at: 0,
         zip64: false,
@@ -91,16 +95,26 @@ fn list(app: &Path) -> Res<Vec<Entry>> {
         if last.0 != item.mtime {
             last = (item.mtime, dos_time(item.mtime));
         }
-        out.push(Entry { crc: crc32(0, &link), name, path, item, link, size, dos: last.1, deflated: false, packed: size, at: 0, zip64: false });
+        // the archive says that its names are UTF-8
+        std::str::from_utf8(&name).map_err(|_| format!("{}: file name is not UTF-8", String::from_utf8_lossy(&item.rel)))?;
+        out.push(Entry { crc: crc32(0, &link), name, path, item, link, size, dos: last.1, deflated: false, lent: false, packed: size, at: 0, zip64: false });
     }
     Ok(out)
 }
 
+fn changed(path: &Path) -> String {
+    format!("{}: changed while archiving", path.display())
+}
+
 impl Entry {
-    /// The file's bytes, as long as it still has the size it was listed with.
+    /// The file's bytes, as long as it is still as it was listed.
     fn open(&self) -> Res<Whole> {
         let f = Whole::open(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
-        if f.len() as u64 != self.size { Err(format!("{}: changed while archiving", self.path.display())) } else { Ok(f) }
+        if files::same(&f.meta, self.size, self.time()) { Ok(f) } else { Err(changed(&self.path)) }
+    }
+
+    fn time(&self) -> (i64, i64) {
+        (self.item.mtime, self.item.mtime_nsec)
     }
 
     fn known_crc(&self) -> Option<u32> {
@@ -193,7 +207,8 @@ fn directory(entries: &[Entry], start: u64) -> Vec<u8> {
 
 enum Piece {
     Bytes(Vec<u8>),
-    File(PathBuf),
+    /// and its time
+    File(PathBuf, (i64, i64)),
 }
 
 struct Part {
@@ -213,7 +228,7 @@ pub struct Stream {
 /// Times of the last plan or stored write, or why it failed; for the app's log.
 pub static LAST_TIMING: Mutex<String> = Mutex::new(String::new());
 
-fn note(s: String) {
+pub(crate) fn note(s: String) {
     if let Ok(mut t) = LAST_TIMING.lock() {
         *t = s;
     }
@@ -261,7 +276,7 @@ impl Stream {
             e.zip64 = e.size >= MAX32;
             s.bytes(&e.local_header());
             if e.has_data() {
-                s.parts.push(Part { start: s.size, len: e.size, piece: Piece::File(std::mem::take(&mut e.path)) });
+                s.parts.push(Part { start: s.size, len: e.size, piece: Piece::File(std::mem::take(&mut e.path), e.time()) });
                 s.size += e.size;
             } else {
                 s.bytes(&e.link);
@@ -290,7 +305,7 @@ impl Stream {
     }
 
     /// Copies the bytes at `off` into `buf`. Returns how many (0 at the end). An error if a file
-    /// can't be read or became shorter since the plan. Several threads may read at once.
+    /// can't be read, or has another size or time than in the plan. Several threads may read at once.
     pub fn read(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         let first = self.parts.partition_point(|p| p.start + p.len <= off);
         let mut done = 0;
@@ -303,7 +318,14 @@ impl Stream {
             let to = &mut buf[done..done + n];
             match &p.piece {
                 Piece::Bytes(b) => to.copy_from_slice(&b[at as usize..][..n]),
-                Piece::File(path) => File::open(path)?.read_exact_at(to, at)?,
+                Piece::File(path, time) => {
+                    let f = File::open(path)?;
+                    let got = f.read_exact_at(to, at);
+                    if !files::same(&f.metadata()?, p.len, *time) {
+                        return Err(io::Error::other(changed(path))); // the CRC is no longer right
+                    }
+                    got?;
+                }
             }
             done += n;
         }
@@ -340,21 +362,33 @@ struct Out<'a> {
     pos: u64,
 }
 
-/// The name of an archive while it is being written.
-pub fn part(to: &Path) -> PathBuf {
-    let mut part = to.as_os_str().to_owned();
-    part.push(".part");
-    part.into()
+static UNFINISHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The archives that are being written, under the names that they have until they are complete. They
+/// stay behind if the program ends now.
+pub fn unfinished() -> Vec<PathBuf> {
+    UNFINISHED.lock().unwrap().clone()
 }
 
 impl Out<'_> {
-    fn new<'a>(to: &'a Path, from: Option<&Path>) -> io::Result<Out<'a>> {
-        if fs::metadata(to).is_ok_and(|m| !m.is_file()) {
-            return Err(io::Error::other("not a regular file")); // but a folder, or /dev/null
+    fn new<'a>(app: &Path, to: &'a Path, from: Option<&Path>) -> Res<Out<'a>> {
+        let bad = |what: &dyn Display| format!("{}: {what}", to.display());
+        // what only the last step would find out: the file has another name until then
+        if !to.file_name().is_some_and(|n| to.as_os_str().as_bytes().ends_with(n.as_bytes())) {
+            return Err(bad(&"not a file name")); // but "folder/", "folder/." or nothing
         }
-        let part = part(to);
-        let _ = fs::remove_file(&part);
-        let file = BufWriter::with_capacity(1 << 20, File::create_new(&part)?);
+        match fs::metadata(to) {
+            Ok(m) if !m.is_file() => return Err(bad(&"not a regular file")),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(bad(&e)),
+            _ => {}
+        }
+        let folder = std::path::absolute(to).ok().and_then(|p| p.parent()?.canonicalize().ok());
+        if folder.is_some_and(|f| app.canonicalize().is_ok_and(|app| f.starts_with(app))) {
+            return Err(bad(&"the IPA would be in the app, and so in itself"));
+        }
+        let (part, file) = files::part(to).map_err(|e| bad(&e))?;
+        UNFINISHED.lock().unwrap().push(part.clone());
+        let file = BufWriter::with_capacity(1 << 20, file);
         let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
         Ok(Out { file, part, to, over: from.is_some_and(|from| id(from) == id(to)), pos: 0 })
     }
@@ -372,23 +406,31 @@ impl Out<'_> {
             let _ = fs::remove_file(self.to);
         }
         fs::rename(&self.part, self.to)?;
-        self.part = PathBuf::new();
+        UNFINISHED.lock().unwrap().retain(|p| *p != self.part);
         Ok(())
     }
 }
 
 impl Drop for Out<'_> {
     fn drop(&mut self) {
-        if !self.part.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.part);
+        let mut all = UNFINISHED.lock().unwrap();
+        if let Some(i) = all.iter().position(|p| *p == self.part) {
+            let _ = fs::remove_file(all.swap_remove(i));
         }
     }
+}
+
+/// Can the IPA of `app` be written to `to`? For callers to ask before they change the app.
+/// `app`: its folder, or the IPA that it is going to be unpacked from.
+pub fn check(app: &Path, to: &Path) -> Res<()> {
+    Out::new(app, to, None)?;
+    if app.is_dir() { list(app).map(drop) } else { Ok(()) }
 }
 
 /// Writes the IPA of `app` to `to`. `level` 0: stored, 1 to 9: deflated. `from`: the IPA that the
 /// app was unpacked from. At level 1, what didn't change since is copied from it.
 pub fn write(app: &Path, to: &Path, level: u32, from: Option<&Path>, progress: Progress) -> Res<()> {
-    let r = Out::new(to, from).map_err(|e| format!("{}: {e}", to.display())).and_then(|out| match level {
+    let r = Out::new(app, to, from).and_then(|out| match level {
         0 => write_stored(app, out, progress),
         _ => write_deflated(app, out, level.min(9), from.filter(|_| level == 1), progress),
     });
@@ -406,20 +448,11 @@ fn write_stored(app: &Path, mut out: Out, progress: Progress) -> Res<()> {
     let to = out.to;
     let bad = |e: io::Error| format!("{}: {e}", to.display());
     let mut report = Report { progress, total: s.size, done: 0, last: 0.0 };
-    for p in &s.parts {
-        match &p.piece {
-            Piece::Bytes(b) => out.put(b).map_err(bad)?,
-            Piece::File(path) => {
-                let f = Whole::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                if f.len() as u64 != p.len {
-                    return Err(format!("{}: changed while archiving", path.display()));
-                }
-                for piece in f.chunks(8 << 20) {
-                    out.put(piece).map_err(bad)?;
-                    report.add(piece.len() as u64);
-                }
-            }
-        }
+    let mut buf = vec![0; 1 << 20];
+    while out.pos < s.size {
+        let n = s.read(out.pos, &mut buf).map_err(|e| e.to_string())?;
+        out.put(&buf[..n]).map_err(bad)?;
+        report.add(n as u64);
     }
     out.finish().map_err(bad)?;
     note(format!("{times}, write {:.2} ({:.0} MB)", start.elapsed().as_secs_f64() - laid, s.size as f64 / 1048576.0));
@@ -450,7 +483,8 @@ impl<'a> Deflater<'a> {
             return Ok(None);
         };
         e.deflated = (old.data.len() as u64) < old.size;
-        let data = if e.deflated { Bytes::Lent(old.data) } else { e.open()?.bytes };
+        e.lent = e.deflated;
+        let data = if e.lent { Bytes::Lent(old.data) } else { e.open()?.bytes };
         e.packed = data.len() as u64;
         Ok(Some(data))
     }
@@ -578,6 +612,11 @@ fn write_deflated(app: &Path, mut out: Out, level: u32, from: Option<&Path>, pro
     }
     let end = directory(&entries, out.pos);
     out.put(&end).map_err(bad)?;
+    // some bytes of a file that isn't the same any more may be from before, and some from after that
+    let same = |e: &Entry| e.lent || !e.has_data() || fs::symlink_metadata(&e.path).is_ok_and(|m| files::same(&m, e.size, e.time()));
+    if let Some(e) = entries.par_iter().find_any(|e| !same(e)) {
+        return Err(changed(&e.path));
+    }
     out.finish().map_err(bad)
 }
 
@@ -622,10 +661,35 @@ mod tests {
         fs::write(t.0.join("old.ipa"), "x").unwrap();
         write(&app, &t.0.join("old.ipa"), 0, None, None).unwrap();
         assert!(fs::read(t.0.join("old.ipa")).unwrap() == whole);
-        assert!(write(&app, &app, 0, None, None).is_err() && !t.0.join("한글 & <A>.app.part").exists());
+        let files = || fs::read_dir(&t.0).unwrap().count();
+        let before = files();
+        assert!(write(&app, &app, 0, None, None).is_err());
         // no half-written archive is left behind
         assert!(write(&t.0.join("none.app"), &t.0.join("x.ipa"), 1, None, None).is_err());
-        assert!(!t.0.join("x.ipa").exists() && !t.0.join("x.ipa.part").exists());
+        assert!(files() == before && !unfinished().iter().any(|p| p.starts_with(&t.0)));
+        // the longest name that there can be
+        write(&app, &t.0.join("x".repeat(251) + ".ipa"), 1, None, None).unwrap();
+        // none in the app itself: it would be a part of itself, and break the signature
+        std::os::unix::fs::symlink(&app, t.0.join("same app")).unwrap();
+        for to in ["한글 & <A>.app/x.ipa", "same app/empty folder/x.ipa", "nowhere/x.ipa"] {
+            assert!(write(&app, &t.0.join(to), 1, None, None).is_err());
+        }
+        crate::verify::ipa_matches(&t.0.join("0.ipa"), &app).unwrap();
+    }
+
+    /// Two at once to the same place: one of them is there at the end, and whole.
+    #[test]
+    fn two_writers() {
+        let t = Tmp::new();
+        let (app, to) = (t.0.join("A.app"), t.0.join("a.ipa"));
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("x"), vec![7; 2_000_000]).unwrap();
+        for _ in 0..20 {
+            let results = [0, 1].into_par_iter().with_max_len(1).map(|level| write(&app, &to, level, None, None)).collect::<Vec<_>>();
+            assert_eq!(results, [Ok(()), Ok(())]);
+            crate::verify::ipa_matches(&to, &app).unwrap();
+        }
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
     }
 
     /// Files are only copied from the old IPA if they didn't change.

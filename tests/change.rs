@@ -5,7 +5,11 @@ mod common;
 use common::*;
 use plist::{Dictionary, Value};
 use rsign::{bundle::sign_folder, change::Changes, dylib, plists, verify};
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    path::Path,
+};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nmade up";
 const SYSTEM: &str = "/usr/lib/libSystem.B.dylib";
@@ -158,6 +162,7 @@ fn mistakes_change_nothing() {
     put(&t.0, "App", &Slice::dylib().build());
     put(&t.0, "Frameworks", &Slice::dylib().build());
     put(&t.0, &"long".repeat(20), &Slice::dylib().build());
+    put(&t.0, "full.dylib", &Slice { free: 0, ..Slice::dylib() }.build());
     put(&t.0, "program", &Slice::default().build());
     put(&t.0, "text", b"text");
     let before = snapshot(&app);
@@ -169,7 +174,7 @@ fn mistakes_change_nothing() {
     bad.extend(["", "1\t2"].map(|s| Changes { version: text(s), ..Changes::default() }));
     bad.extend(["", "15.", "iOS 15", "-1"].map(|s| Changes { min_os: text(s), ..Changes::default() }));
     bad.extend(["none", "text"].map(|s| Changes { icon: Some(t.path(s)), ..Changes::default() }));
-    bad.extend([&["none"][..], &["text"], &["program"], &["App"], &["Frameworks"], &["ok.dylib", "other/ok.dylib"], &["ok.dylib", "text"]].map(add));
+    bad.extend([&["none"][..], &["text"], &["program"], &["full.dylib"], &["App"], &["Frameworks"], &["ok.dylib", "other/ok.dylib"], &["ok.dylib", "text"]].map(add));
     bad.push(Changes { drop: vec!["ok.dylib".into()], ..Changes::default() });
     bad.push(Changes { drop: vec!["libSystem.B.dylib".into()], ..Changes::default() }); // not one of the app's
     bad.push(add(&[&"long".repeat(20)])); // no room in the app
@@ -180,6 +185,35 @@ fn mistakes_change_nothing() {
         assert!(snapshot(&app) == before, "{c:?}");
     }
     add(&["ok.dylib"]).apply(&app).unwrap();
+    // an app that can't be signed afterwards
+    put(&app, "App", &Slice { free: 15, ..Slice::default() }.build());
+    let before = snapshot(&app);
+    assert!(Changes { no_extensions: true, id: text("a.b"), ..Changes::default() }.apply(&app).unwrap_err().contains("no room"));
+    assert!(snapshot(&app) == before);
+    // nor if only an extension gets more room
+    let lib = || vec!["@executable_path/g.dylib".to_string()];
+    for exe in [Slice { free: 0, ..Slice::default() }.build(), fat(&[Slice { free: 0, dylibs: lib(), ..Slice::default() }.build(), Slice { free: 0, ..Slice::default() }.build()])] {
+        put(&app, "App", &exe);
+        put(&app, "PlugIns/W.appex/W", &Slice { dylibs: lib(), ..Slice::default() }.build());
+        let before = snapshot(&app);
+        assert!(Changes { drop: vec!["g.dylib".into()], name: text("New"), ..Changes::default() }.apply(&app).unwrap_err().contains("no room"));
+        assert!(snapshot(&app) == before);
+    }
+    // or if the extension has no room, or can't be written: a file with other names gets a new one, next to it
+    put(&app, "App", &Slice::default().build());
+    fs::hard_link(app.join("App"), t.path("another")).unwrap();
+    put(&app, "PlugIns/W.appex/W", &Slice { free: 20, ..Slice::default() }.build());
+    assert!(Changes { in_extensions: true, ..add(&["ok.dylib"]) }.apply(&app).is_err());
+    assert_eq!(fs::metadata(app.join("App")).unwrap().nlink(), 2);
+    put(&app, "PlugIns/W.appex/W", &Slice::default().build());
+    fs::hard_link(app.join("PlugIns/W.appex/W"), t.path("W")).unwrap();
+    fs::set_permissions(app.join("PlugIns/W.appex"), fs::Permissions::from_mode(0o555)).unwrap();
+    let before = snapshot(&app);
+    if fs::write(app.join("PlugIns/W.appex/new"), "").is_err() { // root can
+        assert!(Changes { in_extensions: true, ..add(&["ok.dylib"]) }.apply(&app).unwrap_err().contains("W.appex/W: "));
+        assert!(snapshot(&app) == before);
+    }
+    fs::set_permissions(app.join("PlugIns/W.appex"), fs::Permissions::from_mode(0o755)).unwrap();
     // no app
     fs::write(app.join("App"), "text").unwrap();
     assert!(Changes { id: text("a.b"), ..Changes::default() }.apply(&app).is_err());
@@ -210,6 +244,61 @@ fn loads_no_more() {
     assert_eq!(left(&files), [false, true, false, true, false]);
     assert!(t.path("outside/e.dylib").exists());
     assert!(without(&["a.dylib"]).is_err());
+    // it has several names: each is right, and then none may stay
+    let names = ["@executable_path/g.dylib", "@loader_path/g.dylib", "@executable_path/../../g.dylib"];
+    for name in names {
+        put(&app, "App", &exe(&[names[0], SYSTEM, names[1]]));
+        put(&app, "PlugIns/W.appex/W", &exe(&[names[2], SYSTEM]));
+        put(&app, "g.dylib", &Slice::dylib().build());
+        without(&[name]).unwrap();
+        assert_eq!((loads(&app.join("App")), loads(&app.join("PlugIns/W.appex/W"))), (vec![SYSTEM.to_string()], vec![SYSTEM.to_string()]));
+        assert!(!app.join("g.dylib").exists());
+    }
+    // one of the extension's own with the same name is another file
+    put(&app, "PlugIns/W.appex/W", &exe(&[names[0]]));
+    put(&app, "PlugIns/W.appex/g.dylib", &Slice::dylib().build());
+    assert!(without(&[names[2]]).unwrap_err().contains("doesn't load"));
+    assert_eq!(loads(&app.join("PlugIns/W.appex/W")), [names[0]]);
+    // that of the app has this name also if only the extension loads it
+    put(&app, "PlugIns/W.appex/W", &exe(&[names[2]]));
+    put(&app, "g.dylib", &Slice::dylib().build());
+    without(&[names[0]]).unwrap();
+    assert_eq!((loads(&app.join("PlugIns/W.appex/W")), left(&["g.dylib", "PlugIns/W.appex/g.dylib"])), (vec![], vec![false, true]));
+    // the file stays while another library needs it, or if it has another name
+    let needs = Slice { dylibs: vec!["@rpath/g.dylib".into()], ..Slice::dylib() }.build();
+    let mut exports = needs.clone();
+    let command = needs.windows(14).position(|w| w == b"@rpath/g.dylib").unwrap() - 24;
+    exports[command..command + 4].copy_from_slice(&0x8000_001fu32.to_le_bytes()); // LC_REEXPORT_DYLIB
+    let similar = Slice { dylibs: vec!["/usr/lib/libg.dylib".into()], ..Slice::dylib() }.build();
+    for (library, link) in [(needs, false), (exports, false), (similar, true)] {
+        put(&app, "App", &exe(&[names[0], SYSTEM]));
+        put(&app, "g.dylib", &Slice::dylib().build());
+        put(&app, "Frameworks/b.dylib", &library);
+        if link {
+            symlink("../g.dylib", app.join("Frameworks/h.dylib")).unwrap();
+        }
+        without(&["g.dylib"]).unwrap();
+        assert_eq!((loads(&app.join("App")), left(&["g.dylib"])), (vec![SYSTEM.to_string()], vec![true]));
+    }
+    // `..` behind a folder that is a link is somewhere else
+    put(&app, "real/g.dylib", &Slice::dylib().build());
+    fs::create_dir(app.join("real/sub")).unwrap();
+    symlink("real/sub", app.join("short")).unwrap();
+    fs::remove_file(app.join("Frameworks/h.dylib")).unwrap();
+    put(&app, "App", &exe(&[names[0]]));
+    without(&["g.dylib"]).unwrap();
+    assert_eq!(left(&["g.dylib"]), [false]);
+    put(&app, "g.dylib", &Slice::dylib().build());
+    put(&app, "App", &exe(&["@executable_path/short/../g.dylib", SYSTEM]));
+    put(&app, "PlugIns/W.appex/W", &exe(&[names[2]]));
+    without(&["@executable_path/short/../g.dylib"]).unwrap();
+    assert_eq!((loads(&app.join("App")), loads(&app.join("PlugIns/W.appex/W"))), (vec![SYSTEM.to_string()], vec![names[2].to_string()]));
+    assert_eq!(left(&["g.dylib", "real/g.dylib"]), [true, true]);
+    // there was no room for the command of the signature, but now there is
+    put(&app, "App", &Slice { free: 0, dylibs: vec!["@executable_path/h.dylib".into()], ..Slice::default() }.build());
+    without(&["h.dylib"]).unwrap();
+    sign_folder(&app, &rsa().asset(), false).unwrap();
+    put(&app, "App", &exe(&[SYSTEM]));
 
     // another one in its place
     put(&t.0, "x.dylib", &Slice::dylib().build());
@@ -287,8 +376,37 @@ fn an_extension_with_a_foreign_id() {
     put(&app, "PlugIns/W.appex/Info.plist", &info("kr.test.apple.W", "W"));
     let account = sign_folder(&app, &rsa().asset(), false).unwrap();
     assert!(account.contains("refuse") && account.contains("PlugIns/W.appex, kr.test.apple.W"), "{account}");
-    Changes { id: Some("kr.test.app".into()), ..Changes::default() }.apply(&app).unwrap();
+    let set = |id: &str| Changes { id: Some(id.into()), ..Changes::default() }.apply(&app).unwrap();
+    set("kr.test.app");
     assert!(!sign_folder(&app, &rsa().asset(), false).unwrap().contains("refuse"));
+    // several, which would get the same one; and one with the ID of the app itself
+    for (name, id) in [("A", "one.W"), ("B", "two.W"), ("C", "kr.test.app"), ("D", "kr.test.app.two")] {
+        put(&app, &format!("PlugIns/{name}.appex/Info.plist"), &info(id, name));
+        put(&app, &format!("PlugIns/{name}.appex/{name}"), &Slice::default().build());
+    }
+    set("com.two");
+    let ids = || ["A", "B", "C", "D", "W"].map(|n| read(&app.join(format!("PlugIns/{n}.appex/Info.plist")))["CFBundleIdentifier"].as_string().unwrap().to_string());
+    assert_eq!(ids(), ["com.two.W2", "com.two.W22", "com.two.app", "com.two.two", "com.two.W"]);
+    // one that already has the ID that another one gets; and all stay if it is the same
+    put(&app, "PlugIns/A.appex/Info.plist", &info("com.new.W", "A"));
+    for _ in 0..2 {
+        set("com.new");
+        assert_eq!(ids(), ["com.new.W2", "com.new.W22", "com.new.app", "com.new.two", "com.new.W"]);
+    }
+    assert!(!sign_folder(&app, &rsa().asset(), false).unwrap().contains("refuse"));
+    // the one that others have is not in an extension of the app itself
+    put(&app, "PlugIns/A.appex/Info.plist", &info("com.new.watch.W", "A"));
+    put(&app, "Watch/P.app/Info.plist", &info("a.b.watch", "P"));
+    put(&app, "Watch/P.app/PlugIns/W.appex/Info.plist", &info("a.b.watch.W", "W"));
+    set("a.b");
+    let watch = read(&app.join("Watch/P.app/PlugIns/W.appex/Info.plist"))["CFBundleIdentifier"].clone();
+    assert_eq!((ids()[0].as_str(), watch), ("a.b.W2", "a.b.watch.W".into()));
+    // named like the app, whose new ID is the start of the old one; and one that has none
+    put(&app, "PlugIns/C.appex/Info.plist", &info("a.b", "C"));
+    put(&app, "PlugIns/E.appex/Info.plist", &plists::write(&dictionary(&[("CFBundleExecutable", "E".into())]).into()));
+    set("a");
+    assert_eq!(ids()[2], "a.b");
+    assert!(!read(&app.join("PlugIns/E.appex/Info.plist")).contains_key("CFBundleIdentifier"));
 }
 
 /// An app can take extensions of a kind of its own. The kind is named after the app: in a file of

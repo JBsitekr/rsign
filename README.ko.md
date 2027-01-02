@@ -15,7 +15,7 @@ rsign -k cert.p12 -p 비밀번호 -m app.mobileprovision -o signed.ipa app.ipa
 ## zsign과 비교
 
 **서명이 같아요.** 같은 초에 시작하면 rsign과 zsign 1.1.3이 만든 앱은 바이트까지 같아요.
-[`tools/compare.sh`](tools/compare.sh)로 확인하고, 최대 370MB인 앱 45개가 모두 같았어요.[^1]
+[`tools/compare.sh`](tools/compare.sh)로 확인하고, 앱 160가지의 IPA 242개(최대 796MB)가 모두 같았어요.[^1]
 
 **2배에서 9배 빨라요.** 단위는 초예요.
 
@@ -39,7 +39,7 @@ rsign -k cert.p12 -p 비밀번호 -m app.mobileprovision -o signed.ipa app.ipa
 | App Store가 암호화한 실행 파일 | 아무 말 없이 서명해요 | 켜지지 않는다고 알려줘요 |
 | 확장에 남은 이전 서명자의 프로파일 | 남겨 둬요 | 지워요. 다른 기기용이거나 기한이 지난 것이에요 |
 | 권한 값의 `&` | `&amp;amp;`로 써서 프로파일과 달라져요 | 맞게 써요 |
-| 권한 값의 숫자 | 1이 아니면 틀려요 | 맞게 써요 |
+| 권한 값의 정수 | 1이 아니면 틀려요 | 맞게 써요 |
 | 서명 명령을 넣을 자리가 없음 | 코드의 첫 부분을 덮어써요 | 못 한다고 알려줘요 |
 | 옛 서명 뒤에 남은 바이트 | 서명이 깨져요 | 맞게 서명해요 |
 | 링크 | 복사본으로 봉인해요. 앱 밖을 가리키면 서명한 복사본으로 바꿔요 | 링크로 두고 링크로 봉인해요 |
@@ -48,8 +48,8 @@ rsign -k cert.p12 -p 비밀번호 -m app.mobileprovision -o signed.ipa app.ipa
 인증서나 프로파일의 기한이 지났거나, 프로파일에 그 인증서가 없어서 iOS가 거부할 앱이면 그것도 알려줘요.
 
 앱은 누가 만들었는지 알 수 없어요. 앱에 무엇이 들어 있어도 rsign은 그 폴더 밖에 쓰지 않아요. 디스크나
-메모리를 채우려는 속임수(겹친 압축 항목, 끝없이 펼쳐지는 plist)는 거부해요. 파일을 읽는 부분은
-[퍼징](#테스트)해요.
+메모리를 채우려는 속임수(압축된 항목들의 합이 파일보다 큰 IPA, 끝없이 펼쳐지는 plist)는 거부해요.
+파일을 읽는 부분은 [퍼징](#테스트)해요.
 
 [^1]: [`tools/zsign.patch`](tools/zsign.patch)를 적용한 zsign과 비교해요. zsign의 두 가지 차이를 없애는
     패치예요. zsign은 여러 아키텍처가 든 파일에서 마지막 조각의 `__TEXT` 크기를 모든 조각에 쓰고, 번들의
@@ -63,6 +63,8 @@ Rust 1.88 이상과 헤더가 있는 OpenSSL 3이 필요해요 (`apt install lib
 ```
 cargo install --locked --git https://github.com/JBsitekr/rsign rsign
 ```
+
+crates.io의 `rsign`과 `rsign2`는 다른 프로그램이에요. 앱이 아니라 아무 파일에나 서명하는 도구예요.
 
 ## 사용법
 
@@ -105,7 +107,7 @@ rsign -k ... -m ... -b com.example.second -n "두 번째" -l tweak.dylib -o 결�
 - zsign은 옛 ID와 같은 글자를 어디서나 바꿔요. `com.app`이면 `com.apple`도 바뀌어요. rsign은 앱에 속한 ID만
   바꾸고, 앱 ID로 시작하지 않아서 iOS가 거부하는 확장은 바로잡아요.
 - zsign은 Info.plist의 다른 글을 망가뜨려요. `&`가 `&amp;`로 바뀌고 줄바꿈이 사라져요.
-- 앱 ID를 딴 백그라운드 작업이 계속 돌아가고, 확장도 새 버전이 돼요.
+- 앱 ID를 딴 백그라운드 작업이 계속 돌아가고, 앱과 버전이 같던 확장은 함께 새 버전이 돼요.
 - iOS 26부터 앱이 직접 만들 수 있는 확장 종류의 이름도 앱 ID를 따라 바뀌어요.
 
 ### 다른 명령
@@ -119,7 +121,7 @@ rsign matches IPA APP            IPA에 이 앱이 그대로 들어 있는지
 rsign entitlements EXE           서명된 권한 출력
 rsign list EXE                   불러오는 라이브러리 출력
 rsign inject EXE DYLIB [weak]    라이브러리 추가
-rsign remove EXE DYLIB...        라이브러리 빼기
+rsign remove EXE DYLIB...        라이브러리 빼기 (이름은 `list`가 보여 주는 그대로)
 rsign change EXE OLD NEW         다른 라이브러리로 바꾸기
 rsign p12check P12 PASSWORD      비밀번호가 맞는지
 rsign ocsp PROFILE P12 REQUEST.der [REPLY.der]
@@ -131,14 +133,21 @@ rsign ocsp PROFILE P12 REQUEST.der [REPLY.der]
 
 ## 라이브러리로 쓰기
 
-```rust
-use rsign::{bundle, pack, sign::Asset, zip};
+`cargo add --git https://github.com/JBsitekr/rsign rsign`로 넣은 뒤에 이렇게 써요.
 
-let asset = Asset::load(&p12, "password", &profile, None)?;
-zip::extract("in.ipa".as_ref(), "work".as_ref(), None)?;
-// 바꾸려면 여기서 change::Changes { id: Some("com.example.second".into()), ..Default::default() }.apply(app)?
-bundle::sign_folder("work/Payload/My.app".as_ref(), &asset, false)?;
-pack::write("work/Payload/My.app".as_ref(), "out.ipa".as_ref(), 1, Some("in.ipa".as_ref()), None)?;
+```rust
+use rsign::{bundle, change::Changes, pack, sign::Asset, zip};
+use std::{fs, path::Path};
+
+fn main() -> Result<(), String> {
+    let read = |p| fs::read(p).map_err(|e| e.to_string());
+    let asset = Asset::load(&read("cert.p12")?, "PASSWORD", &read("app.mobileprovision")?, None)?;
+    let (ipa, app) = (Path::new("app.ipa"), Path::new("work/Payload/My.app"));
+    zip::extract(ipa, Path::new("work"), None)?; // a new folder: what is there already stays
+    Changes { name: Some("Second one".into()), ..Changes::default() }.apply(app)?;
+    bundle::sign_folder(app, &asset, false)?;
+    pack::write(app, Path::new("signed.ipa"), 1, Some(ipa), None)
+}
 ```
 
 C에서는 [`include/rsign.h`](include/rsign.h)를 쓰세요. `cargo build --release`가 `librsign.so`나
@@ -151,7 +160,7 @@ C에서는 [`include/rsign.h`](include/rsign.h)를 쓰세요. `cargo build --rel
   일의 거의 전부가 여기 있고, 서로 기다릴 것이 없어요.
 - 그다음 안쪽 번들부터 서명해요. 0.0몇 초면 끝나요.
 - 풀 때 구한 체크섬을 크기·시각과 함께 파일의 확장 속성에 적어 둬요. 바뀌지 않은 파일은 서명할 때도 묶을
-  때도 다시 읽지 않아요.
+  때도 다시 읽지 않아요. (같은 크기로 고친 뒤 시각까지 되돌려 놓은 파일만은 알아보지 못해요.)
 - IPA에서 IPA로 갈 때 바뀌지 않은 것은 다시 압축하지 않아요. 실행 파일의 코드도요. 압축된 파일은 블록을 이어
   놓은 것인데, 서명은 실행 파일의 맨 앞과 코드 뒤만 바꿔요. 그래서 양쪽 끝의 블록만 새로 만들고, 그 사이가
   그대로인지는 체크섬으로 확인해요.

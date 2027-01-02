@@ -10,19 +10,28 @@ use crate::{
     sign::Res,
     zip::{self, Unpacker},
 };
-use openssl::cms::{CMSOptions, CmsContentInfo};
+use foreign_types::ForeignType;
+use openssl::{
+    cms::{CMSOptions, CmsContentInfo},
+    stack::Stack,
+    x509::X509,
+};
 use plist::{Dictionary, Value};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io,
-    os::unix::ffi::OsStrExt,
+    os::{raw::c_void, unix::ffi::OsStrExt},
     path::Path,
     sync::OnceLock,
 };
 
 const CMS: u32 = 0x10000;
+
+extern "C" {
+    fn CMS_get1_certs(cms: *mut c_void) -> *mut c_void; // not in openssl-sys
+}
 
 fn be(b: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(*b.get(at..)?.first_chunk()?) as usize)
@@ -92,8 +101,10 @@ struct Bundle {
 /// `app` can be a single Mach-O file too. Ok(summary) or Err(problems).
 pub fn verify(app: &Path) -> Res<String> {
     if app.is_file() {
-        let pages = signature(&Whole::open(app).map_err(|e| e.to_string())?, None)?;
-        return Ok(format!("{pages} pages: all right"));
+        // one in a bundle may be signed with the Info.plist next to it
+        let loose = !app.with_file_name("Info.plist").exists();
+        let pages = signature(&Whole::open(app).map_err(|e| e.to_string())?, None, loose)?;
+        return Ok(format!("{pages} pages: all right{}", if loose { "" } else { " (the files around it are only checked with their folder)" }));
     }
     let items = files::tree(app, Stat::Files)?;
     let sums = items.iter().map(|_| OnceLock::new()).collect();
@@ -117,11 +128,11 @@ pub fn verify(app: &Path) -> Res<String> {
         .into_par_iter()
         .map(|i| {
             let rel = String::from_utf8_lossy(&app.items[i].rel);
-            if app.items[i].kind != Kind::File || !bundle::signable(&rel) {
+            if app.items[i].kind != Kind::File || !(main.contains_key(&*rel) || bundle::signable(&rel)) {
                 return None;
             }
             let r = match app.open(i) {
-                Ok(f) if f.is_macho() => signature(&f, main.get(&*rel).map(|b| (&app, *b))),
+                Ok(f) if f.is_macho() => signature(&f, main.get(&*rel).map(|b| (&app, *b)), true),
                 Ok(_) => return None,
                 Err(e) => Err(e),
             };
@@ -140,6 +151,10 @@ pub fn verify(app: &Path) -> Res<String> {
 
 /// Every file of a bundle is sealed, with the right hashes, and nothing else is. Returns the number of seals.
 fn resources(app: &App, b: &Bundle) -> Res<usize> {
+    let exe = app.find(&format!("{}{}", b.prefix, b.exe)).filter(|i| app.items[*i].kind == Kind::File).ok_or_else(|| format!("{}: missing", b.exe))?;
+    if !app.open(exe).map_err(|e| format!("{}: {e}", b.exe))?.is_macho() {
+        return Err(format!("{}: not a Mach-O executable", b.exe)); // the others are checked with the rest of the code
+    }
     let rel = format!("{}_CodeSignature/CodeResources", b.prefix);
     let seals = app.plist(&rel).ok_or("CodeResources: can't be read")?;
     let section = |k: &str| seals.get(k).and_then(|v| v.as_dictionary());
@@ -181,8 +196,9 @@ fn resources(app: &App, b: &Bundle) -> Res<usize> {
     Ok(new.len())
 }
 
-/// Checks the signature of every slice; returns the number of code pages checked.
-fn signature(file: &[u8], bundle: Option<(&App, &Bundle)>) -> Res<usize> {
+/// Checks the signature of every slice; returns the number of code pages checked. `loose`: without a
+/// bundle, an Info.plist in the file itself counts.
+fn signature(file: &[u8], bundle: Option<(&App, &Bundle)>, loose: bool) -> Res<usize> {
     let mut pages = 0;
     for s in macho::slices(file)? {
         let (code, signature) = s.signed_parts(file).ok_or("not signed")?;
@@ -192,7 +208,7 @@ fn signature(file: &[u8], bundle: Option<(&App, &Bundle)>) -> Res<usize> {
         let blobs = blobs(signature).ok_or("damaged signature")?;
         let dirs: Vec<&[u8]> = blobs.iter().filter(|b| is_directory(*b.0)).map(|b| *b.1).collect();
         for d in &dirs {
-            pages += directory(d, code, &blobs, bundle)?;
+            pages += directory(d, code, &blobs, bundle, if loose { s.info_plist(file) } else { &[] })?;
         }
         // the CMS signature covers the first CodeDirectory, and names the hashes of all of them
         let first = blobs.get(&0).ok_or("no CodeDirectory")?;
@@ -222,7 +238,8 @@ fn names(cms: &[u8], dirs: &[&[u8]]) -> bool {
     listed().is_none_or(|l| l.iter().eq(hashes.iter().map(start).collect::<Vec<_>>().iter())) && (find(&second).is_none() || hashes.iter().all(|h| h.len() == 20 || find(h).is_some()))
 }
 
-fn directory(d: &[u8], code: &[u8], blobs: &BTreeMap<u32, &[u8]>, bundle: Option<(&App, &Bundle)>) -> Res<usize> {
+/// `plist`: the one that counts if there is no bundle, or nothing if that isn't known.
+fn directory(d: &[u8], code: &[u8], blobs: &BTreeMap<u32, &[u8]>, bundle: Option<(&App, &Bundle)>, plist: &[u8]) -> Res<usize> {
     let short = "damaged CodeDirectory";
     let field = |at| be(d, at).ok_or(short);
     let (hashes, special, slots, limit) = (field(16)?, field(24)?, field(28)?, field(32)?);
@@ -252,6 +269,7 @@ fn directory(d: &[u8], code: &[u8], blobs: &BTreeMap<u32, &[u8]>, bundle: Option
             Ok::<_, String>(sums.map(|s| if kind == 1 { s.0.to_vec() } else { s.1[..size].to_vec() }))
         };
         let want = match n {
+            1 if bundle.is_none() => (!plist.is_empty()).then(|| hash(plist)),
             1 => of("Info.plist")?,
             3 => of("_CodeSignature/CodeResources")?,
             2 | 5 | 7 => Some(blobs.get(&n).map_or(vec![0; size], |b| hash(b))),
@@ -276,7 +294,7 @@ pub fn ipa_matches(ipa: &Path, app: &Path) -> Res<String> {
     let mut left: BTreeSet<&[u8]> = items.iter().enumerate().filter(|(i, x)| x.kind != Kind::Dir || !has_files(*i)).map(|(_, x)| &x.rel[..]).collect();
     let mut pairs = Vec::new();
     for e in &entries {
-        if prefix.starts_with(&e.rel) && e.kind == Kind::Dir {
+        if e.kind == Kind::Dir && (e.rel == b"Payload" || e.rel == prefix) {
             continue;
         }
         let rel = e.rel.strip_prefix(&prefix[..]).and_then(|r| r.strip_prefix(b"/")).ok_or_else(|| format!("outside the app: {}", e.name()))?;
@@ -315,9 +333,17 @@ pub fn ipa_matches(ipa: &Path, app: &Path) -> Res<String> {
     Ok(format!("{} entries, the same to the byte", pairs.len()))
 }
 
-/// A Mach-O file without what the time of signing changes: the CMS signature, and the hash of
-/// CodeResources (which lists the hashes of other signed files). Signatures are taken out, and
-/// returned blob by blob.
+/// The certificates in a CMS signature, one after the other.
+fn certificates(cms: &[u8]) -> Option<Vec<u8>> {
+    let cms = CmsContentInfo::from_der(cms).ok()?;
+    let all = unsafe { CMS_get1_certs(cms.as_ptr().cast()) };
+    let all = (!all.is_null()).then(|| unsafe { Stack::<X509>::from_ptr(all.cast()) })?;
+    Some(all.iter().flat_map(|c| c.to_der().unwrap_or_default()).collect())
+}
+
+/// A Mach-O file without what the time of signing changes: the CMS signature but for its
+/// certificates, and the hash of CodeResources (which lists the hashes of other signed files).
+/// Signatures are taken out, and returned blob by blob.
 #[allow(clippy::type_complexity)]
 fn timeless(file: &[u8]) -> Option<(Vec<u8>, Vec<(u32, Vec<u8>)>)> {
     let (mut rest, mut kept) = (file.to_vec(), Vec::new());
@@ -325,8 +351,8 @@ fn timeless(file: &[u8]) -> Option<(Vec<u8>, Vec<(u32, Vec<u8>)>)> {
         let Some((code, signature)) = s.signed_parts(file) else { continue };
         let blobs = blobs(signature)?;
         rest[s.off + code.len()..][..signature.len()].fill(0);
-        for (slot, b) in blobs.into_iter().filter(|b| b.0 != CMS) {
-            let mut b = b.to_vec();
+        for (slot, b) in blobs {
+            let mut b = if slot == CMS { b.get(8..).and_then(certificates).unwrap_or_default() } else { b.to_vec() };
             if is_directory(slot) {
                 let (hashes, size) = (be(&b, 16)?, *b.get(36)? as usize);
                 b.get_mut(hashes.checked_sub(3 * size)?..hashes - 2 * size)?.fill(0);

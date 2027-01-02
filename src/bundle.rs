@@ -96,10 +96,11 @@ pub(crate) fn node<'a>(app: &Path, rel: &str) -> Option<Node<'a>> {
     Some(Node { rel: rel.into(), id, exe, info: hash::sha256(&data), depth: 0, range: 0..0, res_at: 0, exe_at: 0, draft: Mutex::new(None) })
 }
 
-/// The app folder's own bundle, with an executable that can be read.
-pub(crate) fn root<'a>(app: &Path) -> Res<Node<'a>> {
+/// The app folder's own bundle, with an executable that can be signed. `cut`: see macho::has_room.
+pub(crate) fn root<'a>(app: &Path, cut: bool) -> Res<Node<'a>> {
     let root = node(app, "").ok_or("Can't get BundleID or BundleExecutable in Info.plist")?;
     root.exe_is_macho(app).then_some(()).ok_or_else(|| format!("{}: not a Mach-O executable", root.exe))?;
+    macho::has_room(&app.join(&root.exe), cut).then_some(()).ok_or_else(|| format!("{}: {}", root.exe, macho::NO_ROOM))?;
     Ok(root)
 }
 
@@ -107,6 +108,8 @@ pub(crate) fn root<'a>(app: &Path) -> Res<Node<'a>> {
 pub(crate) fn is_extension(rel: &str) -> bool {
     rel.strip_prefix("PlugIns/").or(rel.strip_prefix("Extensions/")).is_some_and(|n| n.ends_with(".appex") && !n.contains('/'))
 }
+
+const ENCRYPTED: &str = "won't start, still encrypted by the App Store";
 
 /// Signs the .app folder in place (zsign ZBundle::SignFolder with force). Returns a one-line
 /// account of files and times for the app's log. `app` can be a single Mach-O file too.
@@ -118,41 +121,45 @@ pub fn sign_folder(app: &Path, asset: &Asset, remove_provision: bool) -> Res<Str
     asset.check()?;
     let doubts = asset.doubts().into_iter().map(|d| format!("iOS will refuse this: {d}"));
     if app.is_file() {
-        macho::draft(app, asset, None, false)?.sign([0; 32])?;
+        let draft = macho::draft(app, asset, None, false)?;
+        let encrypted = draft.encrypted().then(|| ENCRYPTED.to_string());
+        draft.sign([0; 32])?;
         files::next_tick(app);
-        return Ok(doubts.fold(format!("1 Mach-O file, {:.2} s", start.elapsed().as_secs_f64()), |s, d| s + "; " + &d));
+        return Ok(doubts.chain(encrypted).fold(format!("1 Mach-O file, {:.2} s", start.elapsed().as_secs_f64()), |s, d| s + "; " + &d));
     }
-    let root = root(app)?;
+    let root = root(app, false)?;
     if !remove_provision {
         files::write_nofollow(&app.join("embedded.mobileprovision"), &asset.prov_data)?;
     }
 
     let mut items = files::tree(app, Stat::Files)?;
-    let left_over = |i: &mut Item| i.kind == Kind::File && i.rel.rsplit(|&b| b == b'/').next().is_some_and(|n| n.starts_with(macho::PART.as_bytes()));
-    for i in items.extract_if(.., left_over) {
+    let is_bundle = |rel: &[u8]| [".app", ".appex", ".framework", ".xctest"].iter().any(|s| rel.ends_with(s.as_bytes()));
+    // what was left behind when signing was cut off; and profiles in extensions, which are from whoever
+    // signed the app before: for other devices, or out of date
+    let old = |i: &mut Item| {
+        let (folder, name) = i.rel.iter().rposition(|&b| b == b'/').map_or((&[][..], &i.rel[..]), |at| (&i.rel[..at], &i.rel[at + 1..]));
+        let profile = name == b"embedded.mobileprovision" && (is_bundle(folder) || (folder.is_empty() && remove_provision));
+        i.kind != Kind::Dir && (profile || (i.kind == Kind::File && files::is_part(name)))
+    };
+    for i in items.extract_if(.., old) {
         files::remove(&i.path(app))?;
     }
-    let bundle = |i: &&Item| i.kind == Kind::Dir && [".app", ".appex", ".framework", ".xctest"].iter().any(|s| i.rel.ends_with(s.as_bytes()));
     // a nested bundle without a usable executable (resources only) is sealed as it is (zsign fails)
-    let found: Vec<(Node, bool)> = items.par_iter().filter(bundle).filter_map(|i| node(app, std::str::from_utf8(&i.rel).ok()?)).map(|n| { let ok = n.exe_is_macho(app); (n, ok) }).collect();
+    let found: Vec<Result<Node, String>> = items.par_iter().filter(|i| i.kind == Kind::Dir && is_bundle(&i.rel)).map(|i| {
+        let rel = String::from_utf8_lossy(&i.rel);
+        node(app, &rel).filter(|n| n.exe_is_macho(app)).ok_or_else(|| format!("not signed: {rel} (no Mach-O executable)"))
+    }).collect();
     let mut notes: Vec<String> = doubts.collect();
     let mut nodes = vec![root]; // in tree order: outer bundles before inner ones
-    for (n, ok) in found {
-        if ok { nodes.push(n) } else { notes.push(format!("not signed: {} (no Mach-O executable)", n.rel)) }
+    for n in found {
+        n.map_or_else(|note| notes.push(note), |n| nodes.push(n));
     }
     for n in nodes.iter().filter(|n| is_extension(&n.rel) && !n.id.strip_prefix(&nodes[0].id).is_some_and(|r| r.starts_with('.'))) {
         notes.push(format!("iOS will refuse this: the ID of {}, {}, doesn't start with the app's", n.rel, n.id));
     }
 
     // the list as it will be when signing is done: each bundle with a CodeResources file
-    let mut ours: HashSet<Vec<u8>> = HashSet::new();
-    for n in &nodes {
-        ours.insert(n.path("_CodeSignature/CodeResources").into_bytes());
-        // one in an extension is from whoever signed the app before: for other devices, or out of date
-        if (remove_provision || !n.rel.is_empty()) && files::remove(&app.join(n.path("embedded.mobileprovision")))? {
-            items.retain(|i| i.rel != n.path("embedded.mobileprovision").as_bytes());
-        }
-    }
+    let ours: HashSet<Vec<u8>> = nodes.iter().map(|n| n.path("_CodeSignature/CodeResources").into_bytes()).collect();
     items.retain(|i| !ours.contains(&i.rel));
     items.extend(ours.into_iter().map(|rel| Item { rel, kind: Kind::File, mode: 0, size: 0, mtime: 0, mtime_nsec: 0 }));
     items.sort_by(|a, b| by_path(&a.rel, &b.rel)); // fast on a nearly sorted list
@@ -230,7 +237,7 @@ impl<'a> Job<'a> {
 
     fn warn(&self, draft: &Draft, rel: &str) {
         if draft.encrypted() {
-            self.note(format!("won't start, still encrypted by the App Store: {rel}"));
+            self.note(format!("{ENCRYPTED}: {rel}"));
         }
     }
 
@@ -278,6 +285,9 @@ impl<'a> Job<'a> {
     }
 
     fn sums(&self, item: &Item, rel: &str, path: &Path) -> Res<Sums> {
+        if rel.ends_with(".dylib") && !macho::readable(path) {
+            self.note(format!("not signed: {rel} (no Mach-O file)"));
+        }
         if let Some(Known { sums: Some(sums), .. }) = files::recall(path, item) {
             self.known.fetch_add(1, Relaxed);
             return Ok(sums);

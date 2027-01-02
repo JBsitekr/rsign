@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use rsign::{dylib, macho, verify};
-use std::{collections::BTreeSet, fs};
+use std::{collections::BTreeSet, fs, os::unix::fs::MetadataExt};
 
 const SYSTEM: &str = "/usr/lib/libSystem.B.dylib";
 
@@ -25,8 +25,16 @@ fn list_inject_change_remove() {
             assert!(dylib::change(&exe, &old, new), "{new}");
             has(&[SYSTEM, new]);
         }
+        // if nothing can or must be changed, the file isn't touched: it may have other names
+        let _ = fs::remove_file(t.path("other"));
+        fs::hard_link(&exe, t.path("other")).unwrap();
+        let state = || fs::metadata(&exe).map(|m| (m.ino(), m.nlink(), m.ctime(), m.ctime_nsec())).unwrap();
+        let before = state();
         assert!(!dylib::change(&exe, "not there", "y"));
         assert!(!dylib::change(&exe, "x", &"y".repeat(100)));
+        assert!(dylib::remove(&exe, &BTreeSet::from(["not there".to_string()])));
+        assert!(dylib::inject(&exe, "x", true));
+        assert_eq!(state(), before);
         has(&[SYSTEM, "x"]);
         assert!(dylib::remove(&exe, &BTreeSet::from(["x".to_string(), "not there".to_string()])));
         has(&[SYSTEM]);
@@ -79,6 +87,13 @@ fn all_or_nothing() {
     }
     fs::write(&exe, b"#!/bin/sh and more").unwrap();
     assert!(dylib::list(&exe).is_none() && !dylib::inject(&exe, "a", true) && !dylib::remove(&exe, &BTreeSet::new()) && !dylib::change(&exe, "a", "b"));
+    // a new name for it: in the slices that load it, or in none if one has no room
+    let loads = |all: &[&[&str]]| fat(&all.iter().map(|names| Slice { dylibs: names.iter().map(|n| n.to_string()).collect(), ..Slice::default() }.build()).collect::<Vec<_>>());
+    fs::write(&exe, loads(&[&["first"], &[SYSTEM]])).unwrap();
+    assert!(dylib::change(&exe, "first", "next") && dylib::list(&exe).unwrap() == ["next", SYSTEM]);
+    fs::write(&exe, loads(&[&["first"], &["x", "first"]])).unwrap();
+    assert!(dylib::change(&exe, "x", "1234567"));
+    assert!(!dylib::change(&exe, "first", "12345678") && dylib::list(&exe).unwrap() == ["first", "1234567", "first"]);
     std::os::unix::fs::symlink("T", t.path("link")).unwrap();
     fs::write(&exe, &file).unwrap();
     assert!(!dylib::remove(&t.path("link"), &BTreeSet::new()));

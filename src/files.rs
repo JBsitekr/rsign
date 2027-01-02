@@ -20,7 +20,8 @@ use std::{
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
     time::Duration,
 };
 
@@ -146,7 +147,7 @@ impl Deref for Bytes<'_> {
 /// An open file with all of its bytes.
 pub struct Whole {
     file: File,
-    meta: Metadata,
+    pub(crate) meta: Metadata,
     pub bytes: Bytes<'static>,
 }
 
@@ -192,6 +193,16 @@ impl Whole {
     }
 }
 
+/// When a file was changed: seconds and nanoseconds.
+fn time(m: &Metadata) -> (i64, i64) {
+    (m.mtime(), m.mtime_nsec())
+}
+
+/// Has a file still this size and time?
+pub(crate) fn same(m: &Metadata, size: u64, time: (i64, i64)) -> bool {
+    (m.len(), self::time(m)) == (size, time)
+}
+
 /// Deletes a file; true if there was one.
 pub fn remove(path: &Path) -> Res<bool> {
     match fs::remove_file(path) {
@@ -209,9 +220,46 @@ pub fn write_nofollow(path: &Path, data: &[u8]) -> Res<()> {
     new.and_then(|mut f| f.write_all(data)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Opens a file to change it, but not through a link. A read-only one is made writable first.
+/// Start of the name of a file that is being built next to the one it will replace.
+const PART: &str = ".rsign-";
+
+/// A new file next to `path`, which it will replace when it is complete. Its name is short, and nothing
+/// else had it, not even a link that came with the app.
+pub(crate) fn part(path: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let part = path.with_file_name(format!("{PART}{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+        match File::create_new(&part) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            new => return Ok((part, new?)),
+        }
+    }
+}
+
+/// Is this the name of one that was left behind?
+pub(crate) fn is_part(name: &[u8]) -> bool {
+    let number = |n: &str| n.parse::<u32>().is_ok_and(|v| v.to_string() == n);
+    std::str::from_utf8(name).ok().and_then(|n| n.strip_prefix(PART)?.split_once('-')).is_some_and(|(process, n)| number(process) && number(n))
+}
+
+/// Like write_nofollow, but the old file stays until all of the new one is written.
+pub(crate) fn replace(path: &Path, data: &[u8]) -> Res<()> {
+    let bad = |e: io::Error| format!("{}: {e}", path.display());
+    let (part, mut file) = part(path).map_err(bad)?;
+    file.write_all(data).and_then(|_| fs::rename(&part, path)).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        bad(e)
+    })
+}
+
+/// Opens a file to change it, but not through a link. A read-only one is made writable first, and one
+/// that has other names too (hard links, maybe outside of the app) is replaced by a copy.
 pub fn open_to_change(path: &Path) -> io::Result<File> {
     let open = || OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(path);
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() > 1) {
+        let (part, _) = part(path)?;
+        fs::copy(path, &part).and_then(|_| fs::rename(&part, path)).inspect_err(|_| drop(fs::remove_file(&part)))?;
+    }
     open().or_else(|e| {
         if e.kind() != io::ErrorKind::PermissionDenied {
             return Err(e);
@@ -253,6 +301,9 @@ fn stamp(crc: u32, size: u64, mtime: i64, nsec: i64) -> [u8; SHORT] {
 
 /// Remembers `k` for the file as it was at `m`. Failure only costs time later.
 pub fn remember(f: &File, m: &Metadata, k: &Known) {
+    if m.nlink() > 1 {
+        return; // the file may have another name outside of the app
+    }
     let mut r = stamp(k.crc, m.len(), m.mtime(), m.mtime_nsec()).to_vec();
     if let Some((a, b)) = &k.sums {
         r.extend_from_slice(a);
@@ -284,7 +335,7 @@ pub(crate) fn next_tick(path: &Path) {
     let touch = || {
         let f = File::open(path).ok()?;
         let done = unsafe { libc::futimens(f.as_raw_fd(), std::ptr::null()) } == 0;
-        f.metadata().ok().filter(|_| done).map(|m| (m.mtime(), m.mtime_nsec()))
+        f.metadata().ok().filter(|_| done).map(|m| time(&m))
     };
     let first = touch();
     // the slowest clocks tick every two seconds
@@ -333,6 +384,25 @@ pub(crate) mod tests {
     impl Drop for Tmp {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Not even in the way are files that have the next names already, or links.
+    #[test]
+    fn unfinished_files_have_names_of_their_own() {
+        let t = Tmp::new();
+        let (first, _) = part(&t.0.join("x")).unwrap();
+        let n: u32 = first.to_str().unwrap().rsplit('-').next().unwrap().parse().unwrap();
+        fs::write(t.0.join("outside"), "theirs").unwrap();
+        let taken: Vec<PathBuf> = (n + 1..n + 200).map(|n| t.0.join(format!("{PART}{}-{n}", std::process::id()))).collect();
+        for (i, p) in taken.iter().enumerate() {
+            if i % 2 == 0 { std::os::unix::fs::symlink("outside", p).unwrap() } else { fs::write(p, "theirs").unwrap() }
+        }
+        replace(&t.0.join("x"), b"new").unwrap();
+        assert_eq!(fs::read(t.0.join("x")).unwrap(), b"new");
+        assert!(taken.iter().all(|p| fs::read(p).unwrap() == b"theirs"));
+        for (name, ours) in [(".rsign-12-0", true), (".rsign-2026", false), (".rsign---", false), (".rsign-1-", false), (".rsign-1-2-3", false), ("rsign-1-2", false)] {
+            assert_eq!(is_part(name.as_bytes()), ours, "{name}");
         }
     }
 

@@ -185,6 +185,7 @@ pub unsafe extern "C" fn rsign_write_ipa(app: *const c_char, out: *const c_char,
         let (Some(app), Some(out)) = (arg(app), arg(out)) else { return Err("missing path".into()) };
         pool().install(|| with_progress(cb, ctx, |p| pack::write(Path::new(&app), Path::new(&out), level.max(0) as u32, None, p)))
     })
+    .map_err(pack::note)
     .is_ok()
 }
 
@@ -196,7 +197,7 @@ pub unsafe extern "C" fn rsign_plan_ipa(app: *const c_char, size: *mut u64, crc_
         let app = arg(app).ok_or("missing path")?;
         pool().install(|| pack::Stream::plan(Path::new(&app)))
     });
-    let Ok(s) = plan else { return null_mut() };
+    let Ok(s) = plan.map_err(pack::note) else { return null_mut() };
     for (to, v) in [(size, s.size), (crc_bytes, s.crc_bytes)] {
         if !to.is_null() {
             *to = v;

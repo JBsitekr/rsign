@@ -4,7 +4,11 @@ mod common;
 
 use common::*;
 use rsign::{pack, verify, zip as ipa};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    path::Path,
+};
 
 fn unpack(t: &Tmp, name: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
     let (from, to) = (t.path(&format!("{name}.ipa")), t.path(name));
@@ -121,6 +125,11 @@ fn names_that_are_not_utf8() {
     let names: Vec<_> = snapshot(&out).into_iter().filter_map(|f| f.0.into_os_string().into_string().unwrap().strip_prefix("Payload/A.app/").map(str::to_string)).collect();
     assert_eq!(names, ["new", "╟╤▒█.txt", "둘 다.txt", "한글.txt"]);
     assert!(unpack(&t, "b", &zip(&[Entry { extra: field(korean, "../evil"), ..entry }])).is_err());
+    // nor into an IPA, which says that its names are (macOS has no such files)
+    let app = out.join("Payload/A.app");
+    if fs::write(app.join(std::ffi::OsStr::from_bytes(b"\xff")), b"").is_ok() {
+        assert!(pack::write(&app, &t.path("c.ipa"), 1, None, None).unwrap_err().contains("not UTF-8"));
+    }
 }
 
 /// Some tools write more entries than the count has room for, without the newer end record.
@@ -160,11 +169,58 @@ fn there_and_back() {
         assert_eq!(snapshot(&out.join("Payload/T.app")), snapshot(&app));
         verify::verify(&out.join("Payload/T.app")).unwrap();
     }
+    // a folder next to the app is not a part of it
+    for (extra, same) in [("Payload", true), ("Payload/T", false), ("Pay", false)] {
+        put(&t.0, "more.ipa", &zip(&[Entry::stored(&format!("{extra}/"), b""), Entry::stored("Payload/T.app/x", b"x")]));
+        put(&t.0, "one/T.app/x", b"x");
+        assert_eq!(verify::ipa_matches(&t.path("more.ipa"), &t.path("one/T.app")).is_ok(), same, "{extra}");
+    }
     // a change after the plan is an error, not a broken archive
-    let plan = pack::Stream::plan(&app).unwrap();
-    fs::write(app.join("big.bin"), b"short").unwrap();
-    let mut buf = vec![0; plan.size as usize];
-    assert!(plan.read(0, &mut buf).is_err());
+    let big = app.join("big.bin");
+    for (data, old_time) in [(&[8; 300_000][..], false), (b"short", false), (b"longer", true)] {
+        let plan = pack::Stream::plan(&app).unwrap();
+        let mut buf = vec![0; plan.size as usize];
+        assert_eq!(plan.read(0, &mut buf).unwrap(), buf.len());
+        let time = fs::metadata(&big).unwrap().modified().unwrap();
+        fs::write(&big, data).unwrap();
+        if old_time {
+            fs::File::options().write(true).open(&big).unwrap().set_modified(time).unwrap();
+        }
+        assert!(plan.read(0, &mut buf).is_err());
+    }
+}
+
+/// A file that changes while the IPA is written, perhaps when half of it is read: that is an error, or the
+/// IPA has all of the file as it was before.
+#[test]
+fn changed_while_packing() {
+    let t = Tmp::new();
+    let app = t.path("T.app");
+    sample_app(&app);
+    let (big, empty) = (app.join("big.bin"), app.join("empty"));
+    let changes: [(&str, &(dyn Fn() + Sync)); 3] = [
+        ("big.bin", &|| fs::write(&big, vec![8; 3_000_000]).unwrap()),
+        ("big.bin", &|| fs::File::options().write(true).open(&big).unwrap().set_len(1000).unwrap()),
+        ("empty", &|| fs::write(&empty, "no longer").unwrap()),
+    ];
+    for (name, change) in changes {
+        for (level, again) in [(0, false), (1, false), (1, true), (9, false)] {
+            fs::write(&big, vec![7; 3_000_000]).unwrap();
+            fs::write(&empty, "").unwrap();
+            rsign::bundle::sign_folder(&app, &rsa().asset(), false).unwrap(); // remembers checksums
+            let (ipa, old) = (t.path("new.ipa"), t.path("old.ipa"));
+            pack::write(&app, &old, 1, None, None).unwrap();
+            match pack::write(&app, &ipa, level, again.then_some(&old), Some(&|_| change())) {
+                Ok(()) => {
+                    assert!(again || name == "empty", "{name}, level {level}");
+                    unpack(&t, "o", &fs::read(&ipa).unwrap()).unwrap(); // checks every CRC
+                    fs::remove_dir_all(t.path("o")).unwrap();
+                    fs::remove_file(&ipa).unwrap();
+                }
+                Err(e) => assert!(e.contains(&format!("{name}: changed while archiving")) && !ipa.exists(), "{e}"),
+            }
+        }
+    }
 }
 
 /// The checksums kept from unpacking must never hide a change.

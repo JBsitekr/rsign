@@ -15,8 +15,8 @@ As with any other tool, you need a signing certificate from Apple and a provisio
 ## Compared with zsign
 
 **The same signatures.** Started at the same second, rsign and zsign 1.1.3 write the same app, to the
-byte. [`tools/compare.sh`](tools/compare.sh) checks that; 45 of 45 apps of up to 370 MB were the
-same.[^1]
+byte. [`tools/compare.sh`](tools/compare.sh) checks that; 242 IPAs of 160 different apps, up to 796 MB,
+were all the same.[^1]
 
 **Two to nine times as fast.** In seconds:
 
@@ -40,7 +40,7 @@ to about the same size: by zsign all over again, by rsign only where something h
 | an executable that the App Store has encrypted | signs it without a word | says that it won't start |
 | a profile of an earlier signer in an extension | keeps it | removes it: it is for other devices, or out of date |
 | `&` in an entitlement | writes `&amp;amp;`, which is not what the profile allows | right |
-| a number in an entitlement | wrong, unless it is 1 | right |
+| an integer in an entitlement | wrong, unless it is 1 | right |
 | no room for the load command of the signature | writes over the first bytes of the code | says so |
 | bytes behind the old signature | a damaged signature | right |
 | a link | sealed as a copy; one to a file outside of the app is replaced by a signed copy | stays a link, and is sealed as one |
@@ -50,8 +50,8 @@ It also tells you when iOS will refuse the app because the certificate or the pr
 profile doesn't list the certificate.
 
 An app can come from anybody. Nothing in it makes rsign write outside of its folder. Tricks to fill the
-disk or the memory are refused: entries of an archive that overlap, property lists that unfold. The
-parsers are [fuzzed](#tests).
+disk or the memory are refused: an archive whose entries, still packed, add up to more than it has, or
+property lists that unfold. The parsers are [fuzzed](#tests).
 
 [^1]: With [`tools/zsign.patch`](tools/zsign.patch), which takes two differences out of zsign: in a
     fat file it writes the size of the last slice's `__TEXT` for every slice, and it signs the
@@ -65,6 +65,8 @@ You need Rust 1.88 or later, and OpenSSL 3 with its headers (`apt install libssl
 ```
 cargo install --locked --git https://github.com/JBsitekr/rsign rsign
 ```
+
+`rsign` and `rsign2` on crates.io are something else: they sign any file, but no apps.
 
 ## Use
 
@@ -108,7 +110,8 @@ rsign -k ... -m ... -b com.example.second -n "Second one" -l tweak.dylib -o OUT.
   belong to the app change, and an extension that isn't named after the app, which iOS refuses, is put
   right.
 - zsign damages other texts in Info.plist: `&` becomes `&amp;`, and line breaks are gone.
-- background tasks named after the app keep working, and extensions get the new version too.
+- background tasks named after the app keep working, and extensions that had the app's version get the
+  new one too.
 - kinds of extensions that the app itself defines, as it can since iOS 26, are renamed with it.
 
 ### Other commands
@@ -122,7 +125,7 @@ rsign matches IPA APP            does the IPA hold exactly this app?
 rsign entitlements EXE           print the entitlements an executable is signed with
 rsign list EXE                   print the libraries it loads
 rsign inject EXE DYLIB [weak]    load one more
-rsign remove EXE DYLIB...        load them no more
+rsign remove EXE DYLIB...        load them no more (names as `list` prints them)
 rsign change EXE OLD NEW         load another in its place
 rsign p12check P12 PASSWORD      does this password open it?
 rsign ocsp PROFILE P12 REQUEST.der [REPLY.der]
@@ -134,14 +137,21 @@ rsign ocsp PROFILE P12 REQUEST.der [REPLY.der]
 
 ## As a library
 
-```rust
-use rsign::{bundle, pack, sign::Asset, zip};
+`cargo add --git https://github.com/JBsitekr/rsign rsign`, and then
 
-let asset = Asset::load(&p12, "password", &profile, None)?;
-zip::extract("in.ipa".as_ref(), "work".as_ref(), None)?;
-// here change::Changes { id: Some("com.example.second".into()), ..Default::default() }.apply(app)?
-bundle::sign_folder("work/Payload/My.app".as_ref(), &asset, false)?;
-pack::write("work/Payload/My.app".as_ref(), "out.ipa".as_ref(), 1, Some("in.ipa".as_ref()), None)?;
+```rust
+use rsign::{bundle, change::Changes, pack, sign::Asset, zip};
+use std::{fs, path::Path};
+
+fn main() -> Result<(), String> {
+    let read = |p| fs::read(p).map_err(|e| e.to_string());
+    let asset = Asset::load(&read("cert.p12")?, "PASSWORD", &read("app.mobileprovision")?, None)?;
+    let (ipa, app) = (Path::new("app.ipa"), Path::new("work/Payload/My.app"));
+    zip::extract(ipa, Path::new("work"), None)?; // a new folder: what is there already stays
+    Changes { name: Some("Second one".into()), ..Changes::default() }.apply(app)?;
+    bundle::sign_folder(app, &asset, false)?;
+    pack::write(app, Path::new("signed.ipa"), 1, Some(ipa), None)
+}
 ```
 
 For C there is [`include/rsign.h`](include/rsign.h). `cargo build --release` makes `librsign.so`, or
@@ -155,7 +165,8 @@ For C there is [`include/rsign.h`](include/rsign.h). `cargo build --release` mak
   wait for anything else.
 - Then the bundles are signed from the inside out. That takes a few hundredths of a second.
 - Checksums from unpacking are kept with each file, in an extended attribute, together with its size
-  and time. What did not change is not read again, for signing or for packing.
+  and time. What did not change is not read again, for signing or for packing. (Only a file that gets
+  other bytes of the same number, and then its old time back, goes unnoticed.)
 - From IPA to IPA, what did not change is not compressed again, not even the code of an executable. A
   compressed file is a row of blocks. Signing changes the first bytes of an executable and those behind
   its code, so only the blocks at both ends are new. The checksums show that all in between is the same.

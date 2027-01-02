@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use rsign::{bundle::sign_folder, hash, macho, sign::Asset, verify};
 use std::{
     fs,
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::Path,
 };
 
@@ -123,6 +123,7 @@ fn odd_executables() {
     assert!(sign("__LINKEDIT too short for the signature", &set(48, 100)));
     assert!(sign("__LINKEDIT too long for the file", &set(48, 1_000_000)));
     assert!(sign("less memory than data", &set(32, 4096)));
+    assert!(sign("more memory than there can be", &set(32, 0xffff_f000)));
     assert!(!sign("__LINKEDIT behind the signature", &set(40, 20_000)));
     assert!(!sign("no __LINKEDIT", &set(8, 0)));
     assert!(!sign("cut off before __LINKEDIT", &Slice::default().build()[..9000]));
@@ -152,11 +153,18 @@ fn nothing_changes_if_it_cannot_work() {
     refused(odd(b"not a plist").unwrap(), "entitlements");
     refused(odd(b"<plist version=\"1.0\"><array/></plist>").unwrap(), "entitlements");
     refused(odd(b"<plist version=\"1.0\"><dict><key>k</key><real>1.5</real></dict></plist>").unwrap(), "entitlements");
+    // these can be read, but not by iOS
+    refused(odd(b"<plist version=\"1.0\"><dict/>").unwrap(), "cut off");
+    refused(odd(b"{ k = v; }").unwrap(), "not XML");
+    for fine in [&b"<plist version=\"1.0\"><dict/></plist>\n<!-- the end -->"[..], b"<plist version=\"1.0\"><dict/></plist >", b"<dict><key>k</key><true/></dict>"] {
+        odd(fine).unwrap().check().unwrap();
+    }
     assert!(Asset::load(&id.p12, "wrong", &id.profile, None).is_err());
     assert!(Asset::load(&id.p12, PASSWORD, b"no plist", None).is_err());
     assert!(Asset::load(&id.p12, PASSWORD, &stranger().profile, None).is_ok()); // the p12 has the certificate
     // the app itself
-    for (file, data) in [("Info.plist", &b"broken"[..]), ("App", b"#!/bin/sh"), ("Info.plist", &info("a.b", "../App")), ("Info.plist", &info("a.b", "folder link"))] {
+    let full = Slice { free: 15, ..Slice::default() }.build();
+    for (file, data) in [("Info.plist", &b"broken"[..]), ("App", b"#!/bin/sh"), ("App", &full), ("Info.plist", &info("a.b", "../App")), ("Info.plist", &info("a.b", "folder link"))] {
         let good = fs::read(app.join(file)).unwrap();
         fs::write(app.join(file), data).unwrap();
         let before = snapshot(&app);
@@ -209,10 +217,89 @@ fn files_that_are_not_signed() {
     for told in ["not signed: cut off (", "not signed: cut off early (", "encrypted by the App Store: PlugIns/W.appex/W"] {
         assert!(account.contains(told), "{account}");
     }
+    assert!(sign_folder(&app.join("PlugIns/W.appex/W"), &rsa().asset(), false).unwrap().contains("encrypted by the App Store"));
     assert!(verify::verify(&app).unwrap_err().contains("cut off: not signed"));
     // something loads this one
     put(&app, "cut off.dylib", &Slice::dylib().build()[..900]);
     assert!(sign_folder(&app, &rsa().asset(), false).unwrap_err().contains("cut off.dylib"));
+}
+
+/// What can't work on the phone is named, if it says by its name what it should be. An extension without
+/// an executable keeps no profile either.
+#[test]
+fn bundles_and_libraries_without_code() {
+    let t = Tmp::new();
+    let app = t.path("T.app");
+    sample_app(&app);
+    put(&app, "cut off.dylib", &Slice::dylib().build()[..12]);
+    put(&app, "Frameworks/NoName.framework/x", b"x");
+    fs::remove_file(app.join("PlugIns/W.appex/W")).unwrap();
+    for bundle in ["Frameworks/NoName.framework", "Resources", "PlugIns/Empty.appex"] {
+        put(&app, &format!("{bundle}/embedded.mobileprovision"), b"old");
+    }
+    let account = sign_folder(&app, &rsa().asset(), true).unwrap();
+    good(&app);
+    for told in ["cut off.dylib (no Mach-O file)", "Frameworks/NoName.framework (", "PlugIns/W.appex (", "PlugIns/Empty.appex ("] {
+        assert!(account.contains(&format!("not signed: {told}")), "{account}");
+    }
+    let left: Vec<_> = snapshot(&app).into_iter().filter(|f| f.1 == b"old").map(|f| f.0).collect();
+    assert_eq!(left, [Path::new("Resources/embedded.mobileprovision")]); // no bundle: a file like any other
+}
+
+/// Only what rsign itself has left behind is deleted.
+#[test]
+fn files_with_a_name_like_ours() {
+    let t = Tmp::new();
+    let app = t.path("T.app");
+    sample_app(&app);
+    let (theirs, ours) = ([".rsign-settings.json", ".rsign-2026", ".rsign-007-1", "a/.rsign-v1-2"], [".rsign-123-0", "a/.rsign-9-87"]);
+    theirs.iter().chain(&ours).for_each(|f| put(&app, f, b"x"));
+    put(&app, "odd ]]> name", b"x");
+    sign_folder(&app, &rsa().asset(), false).unwrap();
+    good(&app);
+    assert!(theirs.iter().all(|f| app.join(f).exists()) && !ours.iter().any(|f| app.join(f).exists()));
+}
+
+/// Another name of a file in the app, outside of it: a cheap copy of the whole app, say.
+#[test]
+fn hard_links() {
+    let t = Tmp::new();
+    let (app, copy) = (t.path("T.app"), t.path("copy"));
+    sample_app(&app);
+    fs::create_dir(&copy).unwrap();
+    for (i, f) in ["App", "Frameworks/libloose.dylib", "Frameworks/A.framework/A", "Info.plist", "big.bin"].iter().enumerate() {
+        fs::hard_link(app.join(f), copy.join(i.to_string())).unwrap();
+    }
+    fs::set_permissions(copy.join("0"), fs::Permissions::from_mode(0o555)).unwrap();
+    let before = snapshot(&copy);
+    let resource = || fs::metadata(copy.join("4")).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
+    let untouched = resource();
+    rsign::change::Changes { id: Some("a.b".into()), ..Default::default() }.apply(&app).unwrap();
+    assert!(rsign::dylib::inject(&app.join("App"), "x", true));
+    sign_folder(&app, &rsa().asset(), false).unwrap();
+    good(&app);
+    rsign::pack::write(&app, &t.path("x.ipa"), 1, None, None).unwrap();
+    assert!(snapshot(&copy) == before && resource() == untouched);
+    assert_eq!(fs::metadata(copy.join("0")).unwrap().permissions().mode() & 0o777, 0o555);
+    assert_eq!(fs::metadata(app.join("App")).unwrap().permissions().mode() & 0o777, 0o755);
+}
+
+/// Each slice of a file without a bundle around it can have an Info.plist of its own.
+#[test]
+fn an_info_plist_in_every_slice() {
+    let t = Tmp::new();
+    let slice = |name: &str| Slice { info: info(name, name), ..Slice::dylib() }.build();
+    put(&t.0, "both", &fat(&[slice("first"), slice("second one")]));
+    put(&t.0, "one", &fat(&[Slice::dylib().build(), slice("only")]));
+    put(&t.0, "zero", &Slice { info: [&info("its.own.id", "x")[..], &[0]].concat(), ..Slice::dylib() }.build());
+    for (file, id) in [("both", "first"), ("one", "one"), ("zero", "its.own.id")] {
+        sign_folder(&t.path(file), &rsa().asset(), false).unwrap();
+        good(&t.path(file));
+        // the signature starts with the CodeDirectory: 88 bytes, then the ID
+        let file = fs::read(t.path(file)).unwrap();
+        let at = file.windows(8).position(|w| w[..4] == [0xfa, 0xde, 0x0c, 0x02]).unwrap();
+        assert!(file[at + 88..].starts_with(&[id.as_bytes(), &[0]].concat()), "{id}");
+    }
 }
 
 /// Whatever is on disk when signing is cut off, signing again repairs it.
@@ -321,6 +408,15 @@ fn verify_notices_every_change() {
     bad("App", &|b| b[5000] ^= 1, "page 1 hash");
     bad("Info.plist", &|b| b.push(b' '), "slot -1");
     bad("Frameworks/A.framework/A", &|b| b[20000] ^= 1, "page");
+    // an executable on its own: its signature is about the Info.plist next to it
+    verify::verify(&app.join("App")).unwrap();
+    for exe in ["App", "Frameworks/A.framework/A"] {
+        bad(exe, &|b| *b = b"text".to_vec(), "not a Mach-O executable");
+        let moved = t.path("moved");
+        fs::rename(app.join(exe), &moved).unwrap();
+        assert!(verify::verify(&app).unwrap_err().contains(&format!("{exe}: missing")));
+        fs::rename(&moved, app.join(exe)).unwrap();
+    }
     // the last byte of the CMS signature, and one of the hash of the CodeDirectory in it
     let exe = fs::read(app.join("App")).unwrap();
     let cms = exe.windows(4).rposition(|w| w == [0xfa, 0xde, 0x0b, 0x01]).unwrap();
@@ -341,6 +437,22 @@ fn verify_notices_every_change() {
     good(&app);
     fs::remove_file(app.join("empty")).unwrap();
     assert!(verify::verify(&app).unwrap_err().contains("missing"));
+}
+
+/// Debug symbols are not signed. What an app starts with is, and is checked, whatever its name.
+#[test]
+fn an_executable_named_like_debug_symbols() {
+    let t = Tmp::new();
+    let app = t.path("T.app");
+    sample_app(&app);
+    let exe = Slice { info: info("not.this.one", "x"), ..Slice::default() }.build();
+    put(&app, "Info.plist", &info("kr.test.app", "App.dSYMtool"));
+    put(&app, "App.dSYMtool", &exe);
+    sign_folder(&app, &rsa().asset(), false).unwrap();
+    good(&app);
+    good(&app.join("App.dSYMtool")); // also alone, though there is another Info.plist in it
+    put(&app, "App.dSYMtool", &exe);
+    assert!(verify::verify(&app).unwrap_err().contains("App.dSYMtool: not signed"));
 }
 
 /// The certificates above the signer's: those in the p12, or Apple's.
@@ -415,4 +527,9 @@ fn copies_differ_only_by_time() {
     assert!(verify::compare(&a, &b).unwrap().contains("differ only by the time"));
     fs::write(b.join("empty"), b"x").unwrap();
     assert!(verify::compare(&a, &b).unwrap_err().contains("empty"));
+    // the same names, but not the same certificate
+    fs::write(b.join("empty"), b"").unwrap();
+    sign_folder(&b, &rsa().asset(), false).unwrap();
+    fs::copy(a.join("embedded.mobileprovision"), b.join("embedded.mobileprovision")).unwrap();
+    assert!(verify::compare(&a, &b).unwrap_err().contains("App: content differs"));
 }

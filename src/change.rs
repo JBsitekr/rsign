@@ -9,6 +9,7 @@ use crate::{
     sign::Res,
 };
 use plist::{Dictionary, Value};
+use rayon::prelude::*;
 use std::{
     collections::BTreeSet,
     fs,
@@ -60,7 +61,7 @@ impl Changes {
             return Ok(Vec::new());
         }
         self.check()?;
-        let root = bundle::root(app)?;
+        let root = bundle::root(app, !self.drop.is_empty())?;
         let info_at = app.join("Info.plist");
         let old = dictionary(&info_at).ok_or("Can't read Info.plist")?;
         let icon = self.icon.as_ref().map(|p| open(p, "a PNG file", |b| b.starts_with(b"\x89PNG\r\n\x1a\n"))).transpose()?;
@@ -71,17 +72,13 @@ impl Changes {
                 return Err(format!("{}: something else in the app has this name", p.display()));
             }
             added.push((name, open(p, "a dylib", macho::is_dylib)?));
+            macho::has_room(p, false).then_some(()).ok_or_else(|| format!("{}: {}", p.display(), macho::NO_ROOM))?;
         }
         let items = files::tree(app, Stat::None)?;
         let names: Vec<&str> = added.iter().map(|a| a.0).collect();
         let (edited, unused) = self.edit_executables(app, &root.exe, &items, &names)?;
 
-        for e in edited {
-            e.write()?;
-        }
-        for path in unused {
-            files::remove(&path)?;
-        }
+        Edited::write(edited)?;
         for (name, file) in &added {
             files::write_nofollow(&app.join(name), file)?;
         }
@@ -92,6 +89,20 @@ impl Changes {
                 _ => {}
             }
         }
+        // other libraries may still load them, in several ways and from any folder (@rpath): a file stays
+        // if its name is among the load commands of another one, or if it has a second name
+        let left = if unused.is_empty() { Vec::new() } else { files::tree(app, Stat::None)? };
+        for file in unused.iter().filter(|f| left.iter().any(|i| i.kind == Kind::File && i.rel == f.as_bytes())) {
+            let (path, name) = (app.join(file), format!("/{}", file.rsplit('/').next().unwrap_or(file)));
+            let needed = |i: &Item| match i.kind {
+                Kind::Dir => false,
+                Kind::File => i.rel != file.as_bytes() && dylib::names(&i.path(app), &name),
+                Kind::Link => i.path(app).canonicalize().is_ok_and(|to| path.canonicalize().is_ok_and(|p| p == to)),
+            };
+            if !left.par_iter().any(needed) {
+                files::remove(&path)?;
+            }
+        }
         let mut info = old.clone();
         for name in self.edit_info(&mut info, &root.id, &items) {
             icon.as_ref().map_or(Ok(()), |png| files::write_nofollow(&app.join(name), png))?;
@@ -100,7 +111,7 @@ impl Changes {
         let notes = self.rename(app, &items)?;
         // last: until then a second try still finds the old ID
         if info != old {
-            files::write_nofollow(&info_at, &plists::write(&info.into()))?;
+            files::replace(&info_at, &plists::write(&info.into()))?;
         }
         Ok(notes)
     }
@@ -119,44 +130,46 @@ impl Changes {
     }
 
     /// The load commands of the app and its extensions as they are to be, not written yet; and the
-    /// files that are no longer used then. `added`: names of the new dylibs.
-    fn edit_executables(&self, app: &Path, exe: &str, items: &[Item], added: &[&str]) -> Res<(Vec<Edited>, Vec<PathBuf>)> {
-        let (mut edited, mut unused, mut unknown) = (Vec::new(), Vec::new(), BTreeSet::from_iter(&self.drop));
+    /// files that these don't load any more then. `added`: names of the new dylibs.
+    fn edit_executables(&self, app: &Path, exe: &str, items: &[Item], added: &[&str]) -> Res<(Vec<Edited>, BTreeSet<String>)> {
         if added.is_empty() && self.drop.is_empty() {
-            return Ok((edited, unused));
+            return Ok(Default::default());
         }
         let folders = items.iter().filter(|i| i.kind == Kind::Dir).filter_map(|i| std::str::from_utf8(&i.rel).ok());
         let extensions = folders.filter(|r| !self.no_extensions && bundle::is_extension(r)).filter_map(|r| bundle::node(app, r)).filter(|n| n.exe_is_macho(app));
-        for (rel, extension) in std::iter::once((exe.to_string(), false)).chain(extensions.map(|n| (n.path(&n.exe), true))) {
-            let path = app.join(&rel);
-            let mut out = BTreeSet::new();
-            for load in dylib::list(&path).unwrap_or_default() {
-                let name = if extension { load.replacen(ABOVE, BESIDE, 1) } else { load.clone() };
-                let meant = |d: &&String| if d.contains('/') { **d == name } else { name.starts_with('@') && name.rsplit('/').next() == Some(d) };
-                if !self.drop.iter().any(|d| meant(&d)) {
-                    continue;
-                }
-                unknown.retain(|d| !meant(d));
-                // a framework without its executable would be a broken one
-                let file = load.strip_prefix(BESIDE).filter(|f| !f.contains(".framework/"));
-                unused.extend(file.and_then(|f| inside(app, &path.with_file_name(f))));
-                out.insert(load);
+        let all = std::iter::once((exe.to_string(), false)).chain(extensions.map(|n| (n.path(&n.exe), true)));
+        let all: Vec<_> = all.map(|(rel, extension)| (dylib::list(&app.join(&rel)).unwrap_or_default(), rel, extension)).collect();
+        // a path is one that `list` prints, or what the app itself calls the file
+        let named = |d: &str, rel: &str, load: &str| {
+            let same = || meant(exe, d).is_some_and(|file| meant(rel, load) == Some(file));
+            if d.contains('/') { d == load || same() } else { load.starts_with('@') && load.rsplit('/').next() == Some(d) }
+        };
+        // the app and its extensions have different names for the same file: none of them may stay
+        let mut unused = BTreeSet::new();
+        for d in &self.drop {
+            let files: Vec<_> = all.iter().flat_map(|(loads, rel, _)| loads.iter().filter(|l| named(d, rel, l)).map(move |l| meant(rel, l))).collect();
+            if files.is_empty() {
+                return Err(format!("the app doesn't load {d}"));
             }
-            let prefix = if extension { ABOVE } else { BESIDE };
+            unused.extend(files.into_iter().flatten());
+        }
+        let mut edited = Vec::new();
+        for (loads, rel, extension) in &all {
+            let goes = |l: &&String| self.drop.iter().any(|d| named(d, rel, l)) || meant(rel, l).is_some_and(|f| unused.contains(&f));
+            let out: BTreeSet<String> = loads.iter().filter(goes).cloned().collect();
+            let prefix = if *extension { ABOVE } else { BESIDE };
             let new: Vec<String> = added.iter().filter(|_| !extension || self.in_extensions).map(|n| format!("{prefix}{n}")).collect();
-            if out.is_empty() && new.is_empty() {
-                continue;
+            if *extension && out.is_empty() && new.is_empty() {
+                continue; // but the app's own needs a look: has it room for a signature?
             }
-            let e = Edited::new(&path, |h| {
+            edited.push(Edited::new(&app.join(rel), |h| {
                 dylib::take_out(h, &out);
-                new.iter().all(|n| dylib::add(h, n, self.weak))
-            });
-            edited.push(e.ok_or_else(|| format!("{rel}: no room for another load command"))?);
+                new.iter().all(|n| dylib::add(h, n, self.weak)) && h.has_room(0)
+            })?);
         }
-        match unknown.first() {
-            Some(n) => Err(format!("the app doesn't load {n}")),
-            None => Ok((edited, unused)),
-        }
+        // a framework without its executable would be a broken one
+        unused.retain(|f| !f.contains(".framework/"));
+        Ok((edited, unused))
     }
 
     /// The app's own Info.plist. New keys come in the same order as from zsign. Returns the names
@@ -187,9 +200,15 @@ impl Changes {
 
     /// The extensions and watch apps in the app. `outer`: the app's old Info.plist, `old`: its ID.
     fn edit_inner(&self, app: &Path, items: &[Item], outer: &Dictionary, old: &str) -> Res<()> {
-        for i in items.iter().filter(|i| i.kind == Kind::Dir && (i.rel.ends_with(b".app") || i.rel.ends_with(b".appex"))) {
+        let bundles = items.iter().filter(|i| i.kind == Kind::Dir && (i.rel.ends_with(b".app") || i.rel.ends_with(b".appex")));
+        let bundles = bundles.filter_map(|i| {
             let path = i.path(app).join("Info.plist");
-            let Some(before) = dictionary(&path) else { continue };
+            Some((std::str::from_utf8(&i.rel).is_ok_and(bundle::is_extension), dictionary(&path)?, path))
+        });
+        let bundles: Vec<(bool, Dictionary, PathBuf)> = bundles.collect();
+        let ids: Vec<_> = bundles.iter().map(|(extension, d, _)| (d.get("CFBundleIdentifier").and_then(Value::as_string), *extension)).collect();
+        let ids = inner_ids(&ids, old, self.id.as_deref().unwrap_or(old));
+        for ((_, before, path), id) in bundles.iter().zip(ids) {
             let mut info = before.clone();
             if let Some(new) = &self.id {
                 let follow = |v: Option<&mut Value>| {
@@ -199,17 +218,11 @@ impl Changes {
                         }
                     }
                 };
-                follow(info.get_mut("CFBundleIdentifier"));
+                put(&mut info, "CFBundleIdentifier", &id);
                 follow(info.get_mut("WKCompanionAppBundleIdentifier"));
                 let attributes = info.get_mut("NSExtension").and_then(|v| v.as_dictionary_mut()?.get_mut("NSExtensionAttributes"));
                 follow(attributes.and_then(|v| v.as_dictionary_mut()?.get_mut("WKAppBundleIdentifier")));
                 follow(info.get_mut("EXAppExtensionAttributes").and_then(|v| v.as_dictionary_mut()?.get_mut("EXExtensionPointIdentifier")));
-                // iOS refuses extensions that are not named after the app. Somebody changed only its ID before.
-                let stray = info.get("CFBundleIdentifier").and_then(Value::as_string).filter(|id| followed(id, new, new).is_none());
-                if let Some(id) = stray.filter(|_| std::str::from_utf8(&i.rel).is_ok_and(bundle::is_extension)) {
-                    let id = format!("{new}.{}", id.rsplit('.').next().unwrap_or_default());
-                    info.insert("CFBundleIdentifier".into(), id.into());
-                }
             }
             // Apple wants the same version everywhere
             for k in VERSIONS {
@@ -217,8 +230,8 @@ impl Changes {
                     put(&mut info, k, &self.version);
                 }
             }
-            if info != before {
-                files::write_nofollow(&path, &plists::write(&info.into()))?;
+            if info != *before {
+                files::replace(path, &plists::write(&info.into()))?;
             }
         }
         // the kinds of extensions that the app itself defines are named after it
@@ -227,7 +240,7 @@ impl Changes {
             let (Some(new), Some(before)) = (&self.id, dictionary(&path)) else { continue };
             let points: Dictionary = before.iter().map(|(id, v)| (followed(id, old, new).unwrap_or_else(|| id.clone()), v.clone())).collect();
             if points != before {
-                files::write_nofollow(&path, &plists::write(&points.into()))?;
+                files::replace(&path, &plists::write(&points.into()))?;
             }
         }
         Ok(())
@@ -246,7 +259,7 @@ impl Changes {
             let has: Vec<&str> = NAMES.into_iter().filter(|k| d.contains_key(k)).collect();
             if !has.is_empty() {
                 has.iter().for_each(|k| put(&mut d, k, &self.name));
-                files::write_nofollow(&path, &plists::write(&d.into()))?;
+                files::replace(&path, &plists::write(&d.into()))?;
             }
         }
         Ok(notes)
@@ -258,6 +271,39 @@ impl Changes {
 fn followed(id: &str, old: &str, new: &str) -> Option<String> {
     let rest = id.strip_prefix(old).filter(|r| r.is_empty() || r.starts_with('.'))?;
     Some(format!("{new}{rest}"))
+}
+
+/// The IDs of the bundles in an app once its own, `old`, is `new`. `all`: what they are now, and
+/// whether that is one of the app's own extensions. iOS refuses such a one if it isn't named after the
+/// app (somebody changed only its ID before), or if something else has the same ID.
+fn inner_ids(all: &[(Option<&str>, bool)], old: &str, new: &str) -> Vec<Option<String>> {
+    let mut ids: Vec<Option<String>> = all.iter().map(|(id, _)| id.map(|id| followed(id, old, new).unwrap_or_else(|| id.into()))).collect();
+    for (n, (before, extension)) in all.iter().enumerate() {
+        let Some(before) = before.filter(|_| *extension) else { continue };
+        let good = |ids: &[Option<String>], id: &str| id.strip_prefix(new).is_some_and(|r| r.starts_with('.')) && !ids.iter().enumerate().any(|(m, other)| m != n && other.as_deref() == Some(id));
+        if ids[n].as_ref().is_some_and(|id| good(&ids, id)) {
+            continue;
+        }
+        let mut id = format!("{new}.{}", before.rsplit('.').next().unwrap_or_default());
+        while !good(&ids, &id) {
+            id.push('2');
+        }
+        ids[n] = Some(id);
+    }
+    ids
+}
+
+/// The file in the app that the executable at `rel` loads by this name, if that is plain to see.
+fn meant(rel: &str, load: &str) -> Option<String> {
+    let mut name = load.strip_prefix(BESIDE).or(load.strip_prefix("@loader_path/"))?;
+    let mut path: Vec<&str> = rel.split('/').collect();
+    path.pop();
+    while let Some(rest) = name.strip_prefix("../") {
+        path.pop()?;
+        name = rest;
+    }
+    path.push(name);
+    (!name.contains("..")).then(|| path.join("/")) // not that of a folder which may be a link
 }
 
 fn put(d: &mut Dictionary, key: &str, v: &Option<String>) {
@@ -273,12 +319,6 @@ fn open(path: &Path, what: &str, fits: fn(&[u8]) -> bool) -> Res<Whole> {
 
 fn dictionary(path: &Path) -> Option<Dictionary> {
     plists::read(&Whole::open(path).ok()?).ok()?.into_dictionary()
-}
-
-/// `path`, if it really is in the app: a folder on the way may be a link.
-fn inside(app: &Path, path: &Path) -> Option<PathBuf> {
-    let folder = path.parent()?.canonicalize().ok()?;
-    (path.file_name().is_some() && folder.starts_with(app.canonicalize().ok()?)).then(|| path.into())
 }
 
 /// A language file: a property list, or text with lines like "key" = "value";

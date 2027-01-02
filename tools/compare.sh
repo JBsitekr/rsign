@@ -2,7 +2,7 @@
 # Signs the app in each IPA with zsign (1.1.3) and with rsign, both at the same made-up time, and
 # checks that the two folders are the same to the byte. Linux; needs a C compiler.
 #   compare.sh RSIGN ZSIGN P12 PASSWORD PROFILE IPA...
-# JOBS=4: four IPAs at a time. OPTIONS="-b com.example.app -S": more options for both
+# JOBS=4: four IPAs at a time. OPTIONS="-b com.example.app -S": more options for both (with absolute paths)
 set -euo pipefail
 export rsign=$(realpath "$1") zsign=$(realpath "$2") p12=$(realpath "$3") password=$4 profile=$(realpath "$5")
 shift 5

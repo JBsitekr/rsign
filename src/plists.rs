@@ -1,8 +1,8 @@
 //! Property lists: reading untrusted ones, writing XML, and entitlements in DER.
 //!
 //! The writer produces exactly what zsign's `style_write_plist` does (tabs, key order as inserted,
-//! only `&` and `<` escaped, reals without a fraction printed as integers). Entitlements and
-//! CodeResources are hashed into the signature, so the bytes must match.
+//! only `&` and `<` escaped, reals without a fraction printed as integers), unless that is not XML or
+//! another value. Entitlements and CodeResources are hashed into the signature, so the bytes must match.
 
 use base64::Engine;
 use plist::{
@@ -19,6 +19,9 @@ use std::{borrow::Cow, io::Cursor};
 pub fn read(data: &[u8]) -> Result<Value, String> {
     const DEPTH: usize = 128;
     const TEXT: usize = 256 << 20;
+    // XML in an executable may end with a zero, as texts do in C
+    let zeros = if data.starts_with(b"bplist") { 0 } else { data.iter().rev().take_while(|b| **b == 0).count() };
+    let data = &data[..data.len() - zeros];
     let (mut depth, mut events, mut text) = (0usize, 0usize, 0usize);
     let mut refused = None;
     let events = Reader::new(Cursor::new(data)).map_while(|e| {
@@ -55,8 +58,8 @@ pub fn write(v: &Value) -> Vec<u8> {
 }
 
 pub(crate) fn esc(s: &str) -> Cow<'_, str> {
-    if s.contains(['&', '<']) {
-        s.replace('&', "&amp;").replace('<', "&lt;").into()
+    if s.contains(['&', '<']) || s.contains("]]>") {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace("]]>", "]]&gt;").into()
     } else {
         s.into()
     }
@@ -100,6 +103,9 @@ pub(crate) fn value(s: &mut String, v: &Value, ind: &str) {
             } else {
                 format!("{r:.15}")
             };
+            // very big and very small ones don't fit
+            let same = t.parse().is_ok_and(|n: f64| n == *r || (r.fract() != 0.0 && (n - r).abs() < r.abs() * 1e-9));
+            let t = if same { t } else { r.to_string() };
             s.push_str(&format!("{ind}<real>{t}</real>\n"));
         }
         // shortcut: zsign prints dates in local time; entitlements and CodeResources never carry dates
@@ -170,10 +176,21 @@ mod tests {
         d.insert("a".into(), Value::Array(vec!["x".into(), 1.into(), true.into()]));
         let v = Value::Dictionary(d);
         assert_eq!(read(&write(&v)).unwrap(), v);
+        assert_eq!(read(&[&write(&v)[..], &[0, 0]].concat()).unwrap(), v);
         let mut bin = Vec::new();
         v.to_writer_binary(&mut bin).unwrap();
         assert_eq!(read(&bin).unwrap(), v);
         assert!(read(b"").is_err() && read(b"hello").is_err());
+    }
+
+    /// As zsign writes them, but every value stays what it is, and the result is XML.
+    #[test]
+    fn odd_values() {
+        for (n, want) in [(0.5, "0.500000000000000"), (2.0 / 3.0, "0.666666666666667"), (1000.0, "1000"), (-3.0, "-3"), (1e-20, "0.00000000000000000001"), (1.23456789e-10, "0.000000000123456789"), (1e20, "100000000000000000000"), (9223372036854777856.0, "9223372036854778000"), (f64::INFINITY, "+infinity"), (f64::NEG_INFINITY, "-inf")] {
+            let xml = String::from_utf8(write(&Value::Real(n))).unwrap();
+            assert!(xml.contains(&format!("<real>{want}</real>")), "{n}: {xml}");
+        }
+        assert_eq!(esc("a]]>b > c & <d>"), "a]]&gt;b > c &amp; &lt;d>");
     }
 
     #[test]
