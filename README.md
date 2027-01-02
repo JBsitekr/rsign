@@ -18,16 +18,10 @@ As with any other tool, you need a signing certificate from Apple and a provisio
 byte. [`tools/compare.sh`](tools/compare.sh) checks that; 242 IPAs of 160 different apps, up to 796 MB,
 were all the same.[^1]
 
-**Two to nine times as fast.** In seconds:
-
-| | folder: zsign 1.1.3 | rsign | IPA to IPA: zsign 1.1.3 | rsign |
-|---|---:|---:|---:|---:|
-| 785 files, 185 MB, mostly code | 1.15 | **0.26** | 5.2 | **0.7** |
-| 2246 files, 447 MB | 4.17 | **0.81** | 14.5 | **1.6** |
-| 1558 files, 438 MB, mostly resources | 1.75 | **0.84** | 13.1 | **1.5** |
-
-Best of 3 on a Pentium G5420: two cores, and no instructions for SHA. The IPAs are compressed (`-z 1`),
-to about the same size: by zsign all over again, by rsign only where something has changed.
+**Roughly two to nine times as fast**, depending on the app and the computer. Apps of about 450 MB were
+signed in their folder in less than a second, where zsign took two to four. From IPA to IPA, compressed
+(`-z 1`), it was about a second and a half instead of 14: zsign compresses everything again, rsign only
+what has changed.
 
 **Odd apps are no problem**, or you are told what is.
 
